@@ -97,6 +97,33 @@ export async function recordFetchOutcome(input: {
   const error = input.error ?? "";
   const detail = { lastFound: input.found, lastError: error.slice(0, 300), ...input.detail };
   if (input.status === "ok" && input.found > 0) {
+    const [median] = await sql<{ median: number | null }[]>`
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY found_count)::float AS median
+      FROM (SELECT found_count FROM fetch_runs WHERE source_id = ${input.sourceId} AND status = 'ok'
+            ORDER BY id DESC OFFSET 1 LIMIT 20) prior_runs`;
+    const dropped = median?.median != null && median.median >= 5 && input.found <= median.median * 0.2;
+    if (dropped) {
+      const streak = before.structural_streak + 1;
+      const nextState: GuardState = before.state === "quarantined" || streak >= confirmations ? "quarantined" : "degraded";
+      await transitionState(input.sourceId, nextState, "item_drop", "system", { ...detail, median: median!.median }, {
+        fail_streak: 0, structural_streak: streak, recovery_streak: 0,
+        next_probe_at: nextState === "quarantined" ? new Date(Date.now() + WEEK_MS) : null,
+      });
+      return;
+    }
+    if (before.state === "quarantined") {
+      const passes = before.recovery_streak + 1;
+      if (passes < 2) {
+        await transitionState(input.sourceId, "quarantined", "probe_passed_once", "system", detail, {
+          recovery_streak: passes, last_probe_at: new Date(), next_probe_at: new Date(Date.now() + WEEK_MS),
+        });
+        return;
+      }
+      await transitionState(input.sourceId, "normal", "probe_recovered", "system", detail, {
+        fail_streak: 0, structural_streak: 0, recovery_streak: passes, last_probe_at: new Date(), next_probe_at: null,
+      });
+      return;
+    }
     if (before.state !== "normal" || before.reason !== "ok") {
       await transitionState(input.sourceId, "normal", "ok", "system", detail, {
         fail_streak: 0, structural_streak: 0, recovery_streak: 0, next_probe_at: null,
@@ -121,9 +148,15 @@ export async function recordFetchOutcome(input: {
   }
   const network = /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|fetch failed|network/i.test(error);
   const structural = /no items|selector|parse|unsupported config|\b404\b|\b410\b|invalid html|challenge/i.test(error);
-  if (network && !structural) {
-    await transitionState(input.sourceId, "pending_review", "network_unreachable", "system", detail, {
+  if (before.state === "quarantined") {
+    await transitionState(input.sourceId, "quarantined", before.reason, "system", detail, {
       fail_streak: before.fail_streak + 1, recovery_streak: 0, next_probe_at: new Date(Date.now() + WEEK_MS),
+    });
+    return;
+  }
+  if (network && !structural) {
+    await transitionState(input.sourceId, "degraded", "network_unreachable", "system", detail, {
+      fail_streak: before.fail_streak + 1, structural_streak: 0, recovery_streak: 0, next_probe_at: null,
     });
     return;
   }

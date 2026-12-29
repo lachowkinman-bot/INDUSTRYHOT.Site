@@ -97,10 +97,10 @@ export function tagCondition(tag: string | null | undefined) {
   return sql`AND p.tags @> ${[tag]}::text[]`;
 }
 
-/** Reader-facing country/region filter from the source-eval pack metadata. */
+/** Reader-facing country/region filter using the country tag carried by official sources. */
 export function countryCondition(country: string | null | undefined) {
   if (!country) return sql``;
-  return sql`AND EXISTS (SELECT 1 FROM source_eval_pack_entries country_e WHERE country_e.source_id = p.source_id AND country_e.country = ${country})`;
+  return sql`AND EXISTS (SELECT 1 FROM sources country_src WHERE country_src.id = p.source_id AND country_src.tags @> ${[country]}::text[])`;
 }
 
 function mediaView(m: Record<string, any>, mode: "card" | "thumb" | "full" = "thumb", responsive = false): MediaView | null {

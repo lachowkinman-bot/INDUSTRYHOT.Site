@@ -109,6 +109,20 @@ export default function AllPage() {
         <FeedBar base="/all" category={f.category} channel={f.channel} />
       )}
       <ActiveFilters base="/all" category={f.category} channel={f.channel} tag={f.tag} />
+      <Form method="get" action="/all" className="mb-3 flex items-center gap-1 lg:hidden">
+        {f.channel !== "all" && <input type="hidden" name="channel" value={f.channel} />}
+        {f.category && <input type="hidden" name="category" value={f.category} />}
+        {f.tag && <input type="hidden" name="tag" value={f.tag} />}
+        {f.q && <input type="hidden" name="q" value={f.q} />}
+        <input
+          name="country"
+          defaultValue={f.country ?? ""}
+          placeholder="国家/地区"
+          aria-label="按国家或地区筛选"
+          className="h-10 min-w-0 flex-1 rounded-full bg-bg-sunk px-3 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft focus:bg-surface focus:ring-accent"
+        />
+        <button type="submit" className="h-10 shrink-0 rounded-full px-3 text-[13px] font-medium text-accent">筛选国家</button>
+      </Form>
 
       {/* Desktop, as on 精选: the title, then one filter row with the search field aligned on the right. */}
       <div className="hidden lg:block">

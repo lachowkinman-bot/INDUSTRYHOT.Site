@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useLoaderData } from "react-router";
+import { useLoaderData, useSearchParams } from "react-router";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { adminGet } from "@aihot/web/lib/admin.server";
 import { useAdminAction } from "@aihot/web/features/admin/action";
@@ -9,7 +9,8 @@ type Row = Record<string, any>;
 
 interface PageData {
   status: Row;
-  sources: { rows: Row[] };
+  sources: { rows: Row[]; total: number };
+  coverage: { domains: Row[]; gaps: Row[]; candidates: number };
   feedback: { rows: Row[]; stats: Row[] };
   sampling: { rows: Row[] };
   weights: { paused: boolean; minSample: number; halfLifeDays: number; slices: Row[] };
@@ -19,9 +20,16 @@ interface PageData {
 }
 
 export async function loader({ request }: LoaderArgs) {
-  const [status, sources, feedback, sampling, weights, insights, packs, candidates] = await Promise.all([
+  const url = new URL(request.url);
+  const sourceQuery = new URLSearchParams();
+  for (const key of ["q", "domain", "country", "dimension", "kind", "tier", "state", "packStatus"]) {
+    const value = url.searchParams.get(key);
+    if (value) sourceQuery.set(key, value);
+  }
+  const [status, sources, coverage, feedback, sampling, weights, insights, packs, candidates] = await Promise.all([
     adminGet<Row>(request, "/api/admin/source-eval/status"),
-    adminGet<{ rows: Row[] }>(request, "/api/admin/source-eval/sources"),
+    adminGet<{ rows: Row[]; total: number }>(request, `/api/admin/source-eval/sources${sourceQuery.size ? `?${sourceQuery}` : ""}`),
+    adminGet<{ domains: Row[]; gaps: Row[]; candidates: number }>(request, "/api/admin/source-eval/coverage"),
     adminGet<{ rows: Row[]; stats: Row[] }>(request, "/api/admin/source-eval/feedback"),
     adminGet<{ rows: Row[] }>(request, "/api/admin/source-eval/sampling"),
     adminGet<{ paused: boolean; minSample: number; halfLifeDays: number; slices: Row[] }>(request, "/api/admin/source-eval/weights"),
@@ -29,7 +37,7 @@ export async function loader({ request }: LoaderArgs) {
     adminGet<{ packs: Row[]; entries: Row[]; overrides: Row[] }>(request, "/api/admin/source-eval/packs"),
     adminGet<{ rows: Row[]; providers: string[] }>(request, "/api/admin/source-eval/candidates"),
   ]);
-  return { status, sources, feedback, sampling, weights, insights, packs, candidates } satisfies PageData;
+  return { status, sources, coverage, feedback, sampling, weights, insights, packs, candidates } satisfies PageData;
 }
 
 function jsonPreview(value: unknown) {
@@ -39,8 +47,9 @@ function jsonPreview(value: unknown) {
 export default function SourceEvalAdmin() {
   const data = useLoaderData() as PageData;
   const { run, pending } = useAdminAction();
+  const [searchParams] = useSearchParams();
   const [url, setUrl] = useState("");
-  const hidden = new Set<string>((data.status.settings as Row).hidden_domains ?? []);
+  const hidden = new Set<string>((data.status.settings as Row).hidden_categories ?? []);
   const settings = data.status.settings as Row;
   const guards = (data.status.guards ?? {}) as Record<string, number>;
   const phaseA = (data.status.phases as Row)?.phaseA ?? null;
@@ -53,7 +62,7 @@ export default function SourceEvalAdmin() {
   const toggleDisplay = async (domain: string) => {
     const next = new Set(hidden);
     if (next.has(domain)) next.delete(domain); else next.add(domain);
-    await run("POST", "/api/admin/source-eval/settings", { hidden_domains: [...next] }, { success: "展示范围已更新" });
+    await run("POST", "/api/admin/source-eval/settings", { hidden_categories: [...next] }, { success: "展示范围已更新" });
   };
 
   const toggleSetting = async (key: string, value: unknown) => {
@@ -71,7 +80,7 @@ export default function SourceEvalAdmin() {
           <div>LLM key：{data.status.llmKeyConfigured ? "已配置" : "未配置"} ｜ 模型调用安全阀：{data.status.modelCallsEnabled ? "开启" : "关闭"}</div>
           <div>Phase A：{phaseA ? `${phaseA.status}（${jsonPreview(phaseA.progress)}）` : "尚未运行"} ｜ Phase B：{phaseB ? `${phaseB.status} ${phaseB.reason ?? ""}（${jsonPreview(phaseB.progress)}）` : "尚未运行"}</div>
           <div>四态：正常 {guards.normal ?? 0} ｜ 降级 {guards.degraded ?? 0} ｜ 隔离 {guards.quarantined ?? 0} ｜ 待复核 {guards.pending_review ?? 0}</div>
-          <div>包：待启用 {data.status.pack?.pending ?? 0} ｜ 已弃用 {data.status.pack?.deprecated ?? 0}</div>
+          <div>包：待启用 {data.status.pack?.pending ?? 0} ｜ 已弃用 {data.status.pack?.deprecated ?? 0} ｜ 同步错误：{settings.sync_error ? String(settings.sync_error) : "无"}</div>
           <div>预算：{(data.status.budgets as Row[]).map((b) => `${b.service} ${b.used_day}/${b.per_day}`).join(" ｜ ") || "无"}</div>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -99,7 +108,30 @@ export default function SourceEvalAdmin() {
       </section>
 
       <section className="mt-5 rounded-panel bg-surface p-4 ring-1 ring-line">
-        <h2 className="text-[15px] font-semibold">信源目录与健康状态（{data.sources.rows.length}）</h2>
+        <h2 className="text-[15px] font-semibold">信源目录与健康状态（{data.sources.total}）</h2>
+        <form method="get" action="/admin/source-eval" className="mt-2 flex flex-wrap items-center gap-2 text-[12.5px]">
+          <input name="q" defaultValue={searchParams.get("q") ?? ""} placeholder="名称/ID" className="rounded border px-2 py-1" />
+          <input name="domain" defaultValue={searchParams.get("domain") ?? ""} placeholder="领域 key" className="w-24 rounded border px-2 py-1" />
+          <input name="country" defaultValue={searchParams.get("country") ?? ""} placeholder="国家/地区" className="w-24 rounded border px-2 py-1" />
+          <select name="state" defaultValue={searchParams.get("state") ?? ""} className="rounded border px-2 py-1">
+            <option value="">全部状态</option>
+            {["normal", "degraded", "quarantined", "pending_review"].map((state) => <option key={state} value={state}>{state}</option>)}
+          </select>
+          <select name="packStatus" defaultValue={searchParams.get("packStatus") ?? ""} className="rounded border px-2 py-1">
+            <option value="">全部包状态</option>
+            {["active", "pending", "deprecated", "local"].map((state) => <option key={state} value={state}>{state}</option>)}
+          </select>
+          <button type="submit" className="rounded border px-3 py-1">检索</button>
+          <a href="/admin/source-eval" className="underline">清除</a>
+        </form>
+        <div className="mt-3 text-[12.5px]">
+          覆盖缺口（活跃源 ≤1 的领域×国家，共 {data.coverage.gaps.length}；候选 {data.coverage.candidates}）：
+          {data.coverage.gaps.slice(0, 12).map((gap, index) => (
+            <span key={index} className="mr-2">{gap.domain}/{gap.country}({gap.sources})</span>
+          ))}
+          {!data.coverage.gaps.length && "无"}
+          <span className="ml-2 text-ink-4">按领域：{data.coverage.domains.map((d) => `${d.domain} ${d.sources} 源/${d.countries} 国/${d.dimensions} 维`).join("，")}</span>
+        </div>
         <div className="mt-2 max-h-[420px] overflow-auto text-[12px]">
           <table className="w-full text-left">
             <thead><tr><th>源</th><th>领域/国家/维度</th><th>包状态</th><th>四态/原因</th><th>诊断</th><th>反馈</th><th>操作</th></tr></thead>
@@ -110,12 +142,14 @@ export default function SourceEvalAdmin() {
                   <td>{row.domain || "-"} / {row.country || "-"} / {row.dimension || "-"}</td>
                   <td>{row.packStatus}{row.packVersion ? ` ${row.packVersion}` : ""}</td>
                   <td>{row.state}<div>{row.stateReason}</div></td>
-                  <td>{row.diagnosis ? `${row.diagnosis.state} / ${row.diagnosis.reason} · ${row.diagnosis.metrics?.items ?? 0} 条` : "-"}</td>
+                  <td>{row.diagnosis ? `${row.diagnosis.state} / ${row.diagnosis.reason} · ${row.diagnosis.metrics?.metrics?.items ?? row.diagnosis.metrics?.items ?? 0} 条 · 无日期 ${row.diagnosis.metrics?.metrics?.undated ?? row.diagnosis.metrics?.undated ?? 0} · 重复 ${row.diagnosis.metrics?.metrics?.duplicates ?? row.diagnosis.metrics?.duplicates ?? 0} · 命中 ${row.diagnosis.metrics?.metrics?.selectorHits ?? row.diagnosis.metrics?.selectorHits ?? 0}` : "-"}{row.lastError ? <div>错：{String(row.lastError).slice(0, 80)}</div> : null}</td>
                   <td>{row.stats ? `${row.stats.useful}/${row.stats.exposures} 有用 · 样本 ${row.stats.sampleCount}` : "无样本"}</td>
                   <td className="space-x-1">
                     <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "reprobe" }, { success: "已复探" })}>复探</button>
                     <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: row.enabled ? "disable" : "enable" }, { success: "已切换启停" })}>{row.enabled ? "停用" : "启用"}</button>
                     <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "normal", reason: "manual" }, { success: "已覆盖状态" })}>恢复</button>
+                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "quarantined", reason: "manual" }, { success: "已隔离" })}>隔离</button>
+                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "pending_review", reason: "manual" }, { success: "已待复核" })}>待复核</button>
                     <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "trial_fetch" })}>试抓</button>
                   </td>
                 </tr>
@@ -209,6 +243,7 @@ export default function SourceEvalAdmin() {
           ))}
         </div>
         <div className="mt-2 flex gap-2">
+          <a href="/api/admin/source-eval/insights/export" className="rounded border px-3 py-1">导出 JSON</a>
           <button className="rounded border px-3 py-1" onClick={() => run("POST", "/api/admin/source-eval/insights/import", { data: { version: 1, slices: [] } }, { success: "空报告已导入校验" })}>导入示例校验</button>
         </div>
       </section>

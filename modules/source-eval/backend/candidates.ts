@@ -6,6 +6,7 @@ import { sql } from "@aihot/backend/db";
 import { chatJson } from "@aihot/backend/providers/llm";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { audit } from "@aihot/backend/audit";
+import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
 import type { SourceRow } from "@aihot/backend/sources/types";
 import { getSettings } from "./settings.ts";
 import { probeWithTimeout, type ProbeResult } from "./probe.ts";
@@ -83,6 +84,8 @@ export async function submitCandidateUrl(input: unknown, actor = "admin"): Promi
   let kind = parsed.kind;
   let probe: ProbeResult;
   let evidence: Record<string, unknown> = { ...(parsed.evidence ?? {}), config: candidateConfig(kind, url, parsed.evidence) };
+  try { assertSupportedConfig(kind as never, candidateConfig(kind, url, parsed.evidence)); }
+  catch (error) { throw Object.assign(new Error(`候选配置不合法：${(error as Error).message}`), { statusCode: 400 }); }
   if (parsed.channel === "url" && parsed.kind === "web_list") {
     const rss = await probeWithTimeout(fakeRow("rss", url), (await getSettings()).phase_a_timeout_ms);
     if (rss.ok) {
@@ -98,7 +101,7 @@ export async function submitCandidateUrl(input: unknown, actor = "admin"): Promi
     probe = await probeWithTimeout(fakeRow(kind, url, parsed.evidence), (await getSettings()).phase_a_timeout_ms);
   }
   const requiresKey = needsExtraKey(kind, url);
-  const status = probe.ok ? "candidate" : "rejected";
+  const status = probe.ok && !requiresKey ? "candidate" : "rejected";
   const host = new URL(url).hostname.replace(/^www\./, "");
   const probeJson = { ok: probe.ok, error: probe.error ?? null, metrics: probe.metrics } as Record<string, unknown>;
   const [row] = await sql<CandidateRow[]>`
@@ -108,8 +111,9 @@ export async function submitCandidateUrl(input: unknown, actor = "admin"): Promi
     ON CONFLICT (url, kind) DO UPDATE SET channel = EXCLUDED.channel, status = EXCLUDED.status, evidence = EXCLUDED.evidence,
       probe = EXCLUDED.probe, requires_key = EXCLUDED.requires_key, updated_at = now()
     RETURNING id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at`;
-  await audit(actor, "source-eval.candidate", `candidate:${row!.id}`, null, null, { url, kind, status, requiresKey }).catch(() => {});
+  await audit(actor, "source-eval.candidate", `candidate:${row!.id}`, null, null, { url, kind, status, requiresKey });
   if (!probe.ok) throw Object.assign(new Error(`候选探针失败：${probe.error ?? "unknown"}`), { statusCode: 400 });
+  if (requiresKey) throw Object.assign(new Error("该候选需要额外 Key，不进入默认候选"), { statusCode: 400 });
   return row!;
 }
 
@@ -121,12 +125,21 @@ export async function enableCandidate(id: number, actor: string): Promise<Candid
   const host = new URL(row.url).hostname.replace(/^www\./, "").replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 40).toLowerCase();
   const sourceId = `${host || "candidate"}-${id}`;
   const cfg = candidateConfig(row.kind, row.url, row.evidence);
-  await sql`INSERT INTO sources (id, name, kind, config, tier, first_party, participation_mode, interval_minutes, tags, enabled, next_fetch_at)
-    VALUES (${sourceId}, ${row.title}, ${row.kind}, ${sql.json(cfg as never)}, 'T2', false, 'editorial', 60, ${[row.domain].filter(Boolean)}, true, now())
-    ON CONFLICT (id) DO UPDATE SET enabled = true, updated_at = now()`;
-  const [updated] = await sql<CandidateRow[]>`UPDATE source_eval_candidates SET status = 'enabled', source_id = ${sourceId}, updated_at = now()
-    WHERE id = ${id} RETURNING id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at`;
-  await audit(actor, "source-eval.candidate.enable", `candidate:${id}`, null, null, { sourceId }).catch(() => {});
+  try { assertSupportedConfig(row.kind as never, cfg); }
+  catch (error) { throw Object.assign(new Error(`候选配置不合法：${(error as Error).message}`), { statusCode: 400 }); }
+  const tags = [row.country, row.dimension, row.domain].filter(Boolean);
+  await sql.begin(async (tx) => {
+    await tx`INSERT INTO sources (id, name, kind, config, tier, first_party, participation_mode, interval_minutes, tags, enabled, next_fetch_at)
+      VALUES (${sourceId}, ${row.title}, ${row.kind}, ${tx.json(cfg as never)}, 'T2', false, 'editorial', 60, ${tags}, true, now())
+      ON CONFLICT (id) DO UPDATE SET enabled = true, updated_at = now()`;
+    await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+      VALUES (${sourceId}, 'local', ${row.country}, ${row.domain}, ${row.country}, ${row.dimension}, 'active', 'local', ${tx.json({ id: sourceId, name: row.title, kind: row.kind, config: cfg, tier: 'T2', tags } as never)}, now())
+      ON CONFLICT (source_id) DO UPDATE SET domain = EXCLUDED.domain, country = EXCLUDED.country, dimension = EXCLUDED.dimension, updated_at = now()`;
+    await tx`UPDATE source_eval_candidates SET status = 'enabled', source_id = ${sourceId}, updated_at = now() WHERE id = ${id}`;
+  });
+  const [updated] = await sql<CandidateRow[]>`SELECT id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at
+    FROM source_eval_candidates WHERE id = ${id}`;
+  await audit(actor, "source-eval.candidate.enable", `candidate:${id}`, null, null, { sourceId });
   return updated!;
 }
 
@@ -134,7 +147,7 @@ export async function rejectCandidate(id: number, reason: string, actor: string)
   const [updated] = await sql<CandidateRow[]>`UPDATE source_eval_candidates SET status = 'rejected', evidence = evidence || ${sql.json({ rejectedReason: reason } as never)}, updated_at = now()
     WHERE id = ${id} RETURNING id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at`;
   if (!updated) throw Object.assign(new Error("candidate not found"), { statusCode: 404 });
-  await audit(actor, "source-eval.candidate.reject", `candidate:${id}`, reason, null, null).catch(() => {});
+  await audit(actor, "source-eval.candidate.reject", `candidate:${id}`, reason, null, null);
   return updated;
 }
 
@@ -201,10 +214,16 @@ export async function llmNominateCandidates(): Promise<{ created: number; paused
   if (!config.modelCallsEnabled || settings.model_calls_paused) return { created: 0, paused: true };
   try {
     const model = await modelFor("digest");
+    const existing = await sql<{ source_id: string; domain: string; country: string; dimension: string }[]>`
+      SELECT source_id, domain, country, dimension FROM source_eval_pack_entries WHERE status = 'active' ORDER BY domain, country LIMIT 400`;
+    const coverage = await sql<{ domain: string; countries: number; sources: number }[]>`
+      SELECT domain, count(DISTINCT country)::int AS countries, count(*)::int AS sources
+      FROM source_eval_pack_entries WHERE status = 'active' GROUP BY domain ORDER BY domain`;
     const prompt = [
       "你是信源策展助手。根据九大领域（ai-tech、hotel、restaurant、ecommerce、hr、marketing、finance、legal、consulting）与全球用工/薪税/社保/工作许可来源，提名最多 5 个当前公开可抓取的官方一手或高质量信源。",
       "只返回 JSON：{\"candidates\":[{\"url\":\"https://...\",\"kind\":\"rss|web_list\",\"domain\":\"领域key\",\"country\":\"国家或空字符串\",\"dimension\":\"维度或空字符串\",\"reason\":\"理由\"}]}。",
-      "不要提名需要额外付费 key 的源；不要重复已有信源。",
+      "不要提名需要额外付费 key 的源；不要重复已有信源。优先补齐覆盖缺口（现有信源按领域/国家的数量如下）。",
+      JSON.stringify({ coverage, existingSample: existing.slice(0, 80).map((row) => `${row.domain}/${row.country}/${row.source_id}`) }),
     ].join("\n");
     const result = await chatJson({
       model, purpose: "source_candidate_nomination", subject: "source-eval:nomination", promptVersion: "source-eval-nominate-v1",

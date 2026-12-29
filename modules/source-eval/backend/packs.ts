@@ -5,6 +5,7 @@ import path from "node:path";
 import { REPO_ROOT } from "@aihot/backend/config";
 import { sql, type Db } from "@aihot/backend/db";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
+import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
 import { transitionState } from "./guard.ts";
 
 export interface PackSource {
@@ -51,6 +52,10 @@ export const PACK_FIELDS = [
 type Field = (typeof PACK_FIELDS)[number];
 
 const categoryLabel = new Map<string, string>(CATEGORIES.map((c) => [c.label, c.key]));
+const subtopicDomain: Record<string, string> = {
+  "算力/芯片": "ai-tech", "开源生态": "ai-tech", "模型发布": "ai-tech", "AI 应用": "ai-tech",
+  "酒店运营": "hotel", "连锁/加盟": "restaurant", "企业财税": "finance", "法律合规": "legal",
+};
 
 function metadata(source: PackSource): { domain: string; country: string; dimension: string; audit: string } {
   const tags = source.tags ?? [];
@@ -59,6 +64,7 @@ function metadata(source: PackSource): { domain: string; country: string; dimens
   let dimension = "";
   for (const tag of tags) {
     if (categoryLabel.has(tag)) domain = categoryLabel.get(tag)!;
+    else if (subtopicDomain[tag]) domain = subtopicDomain[tag]!;
   }
   if (tags.length >= 3 && ["用工", "薪税", "社保", "工作许可"].includes(tags[1]!)) {
     country = tags[0]!;
@@ -148,6 +154,8 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
       const baseline = !existingPack;
       const incomingIds = new Set(pack.sources.map((source) => source.id));
       for (const source of pack.sources) {
+        try { assertSupportedConfig(source.kind as never, source.config ?? {}); }
+        catch (error) { throw new Error(`invalid pack source ${source.id}: ${(error as Error).message}`); }
         const meta = metadata(source);
         const old = oldById.get(source.id);
         if (baseline) {

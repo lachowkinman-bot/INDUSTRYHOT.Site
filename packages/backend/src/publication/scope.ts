@@ -19,9 +19,9 @@ export function releasedCondition(now: Date) {
   return sql`(NOT p.selected OR p.visible_after <= ${now})`;
 }
 
-/** Domain display scope set by the site's management modules (empty or missing hides nothing). */
+/** Public category display scope kept in the core settings table (empty or missing hides nothing). */
 export function displayAllowedCondition() {
-  return sql`NOT (coalesce(p.category, '') = ANY (SELECT jsonb_array_elements_text(coalesce((SELECT value FROM settings WHERE key = 'public_hidden_domains'), '[]'::jsonb))))`;
+  return sql`NOT (coalesce(p.category, '') = ANY (SELECT jsonb_array_elements_text(coalesce((SELECT value FROM settings WHERE key = 'public_hidden_categories'), '[]'::jsonb))))`;
 }
 
 /** Listed on public surfaces at `now`: public, pool eligible, and released by then. */

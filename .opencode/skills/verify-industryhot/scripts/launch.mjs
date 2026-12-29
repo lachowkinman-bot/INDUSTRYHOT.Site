@@ -1,4 +1,5 @@
 import { existsSync, openSync, closeSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { EVIDENCE_ROOT, REPO_ROOT, docker, evidenceDir, freePort, waitFor } from "./lib.mjs";
@@ -13,7 +14,8 @@ const log = (message) => console.log(`[verify:${run}] ${message}`);
 const launchLog = path.join(dir, "launch.log");
 const logLine = (message) => import("node:fs").then(({ appendFileSync }) => appendFileSync(launchLog, `${new Date().toISOString()} ${message}\n`));
 
-const dbPassword = "verifypass";
+const dbPassword = randomBytes(18).toString("hex");
+const adminPassword = randomBytes(12).toString("base64url");
 log("starting isolated PostgreSQL container");
 const started = docker(["run", "-d", "--name", pgName, "-e", `POSTGRES_USER=aihot`, "-e", `POSTGRES_PASSWORD=${dbPassword}`, "-e", "POSTGRES_DB=aihot_verify", "-p", `127.0.0.1:${pgPort}:5432`, "postgres:17-alpine"]);
 if (started.status !== 0) {
@@ -25,9 +27,9 @@ const env = {
   DATABASE_URL: `postgres://aihot:${dbPassword}@127.0.0.1:${pgPort}/aihot_verify`,
   AIHOT_DATA_DIR: path.join(dir, "data"),
   AIHOT_CREDENTIALS_DIR: path.join(dir, "no-credentials"),
-  SESSION_SECRET: "verify-session-secret-0123456789abcdef",
-  IMG_PROXY_SIGN_SECRET: "verify-img-secret-0123456789abcdef",
-  ADMIN_PASSWORD: "verify-admin-password-123",
+  SESSION_SECRET: randomBytes(24).toString("hex"),
+  IMG_PROXY_SIGN_SECRET: randomBytes(24).toString("hex"),
+  ADMIN_PASSWORD: adminPassword,
   DEV_AUTH_ROLE: "admin",
   DEV_AUTH_DISPLAY_NAME: "Verify Admin",
   COLLECT_ENABLED: "false",
@@ -45,8 +47,8 @@ const env = {
 };
 const fs = await import("node:fs");
 fs.mkdirSync(env.AIHOT_DATA_DIR, { recursive: true });
-save({ run, dir, pgName, pgPort, apiPort, webPort, baseUrl: `http://127.0.0.1:${webPort}`, apiUrl: `http://127.0.0.1:${apiPort}`, env: { DATABASE_URL: env.DATABASE_URL } });
 function save(state) { writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2)); }
+save({ run, dir, pgName, pgPort, apiPort, webPort, baseUrl: `http://127.0.0.1:${webPort}`, apiUrl: `http://127.0.0.1:${apiPort}` });
 
 async function runNode(args, label) {
   return await new Promise((resolve) => {
@@ -93,7 +95,7 @@ function start(name, script, logName) {
 log("starting api and web");
 const apiPid = start("api", "apps/api/src/main.ts", "api.log");
 const webPid = start("web", "apps/web/server.ts", "web.log");
-const state = { run, dir, pgName, pgPort, apiPort, webPort, apiPid, webPid, baseUrl: `http://127.0.0.1:${webPort}`, apiUrl: `http://127.0.0.1:${apiPort}`, env: { DATABASE_URL: env.DATABASE_URL } };
+const state = { run, dir, pgName, pgPort, apiPort, webPort, apiPid, webPid, baseUrl: `http://127.0.0.1:${webPort}`, apiUrl: `http://127.0.0.1:${apiPort}` };
 save(state);
 
 try {

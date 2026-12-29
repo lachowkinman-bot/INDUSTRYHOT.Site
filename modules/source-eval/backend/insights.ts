@@ -1,8 +1,6 @@
-// Read-only evaluation insights and optional anonymized export/import. Never writes prompts or thresholds.
+// Read-only evaluation insights and optional anonymized export/import. Never writes prompts, thresholds
+// or calls a model on a read path.
 import { z } from "zod";
-import { config } from "@aihot/backend/config";
-import { chatJson } from "@aihot/backend/providers/llm";
-import { modelFor } from "@aihot/backend/editorial/models";
 import { getSettings, setSetting } from "./settings.ts";
 import { feedbackSummary } from "./weights.ts";
 
@@ -26,7 +24,7 @@ function readingOf(slice: { hitRate: number; falseRate: number; active: boolean;
   return "表现稳定，维持当前权重";
 }
 
-export async function buildInsightReport(opts: { withNarrative?: boolean } = {}) {
+export async function buildInsightReport() {
   const summary = await feedbackSummary();
   const slices: InsightSlice[] = summary.slices.map((slice) => ({
     domain: slice.domain, country: slice.country, sourceId: slice.sourceId,
@@ -34,28 +32,6 @@ export async function buildInsightReport(opts: { withNarrative?: boolean } = {})
     factor: slice.factor, status: slice.status,
     reading: readingOf({ hitRate: slice.hitRate, falseRate: slice.falseRate, active: slice.active, sampleCount: slice.sampleCount, factor: slice.factor }),
   }));
-  let narrative: string | null = null;
-  let narrativeError: string | null = null;
-  if (opts.withNarrative) {
-    const settings = await getSettings();
-    if (!config.modelCallsEnabled || settings.model_calls_paused) {
-      narrativeError = "模型调用未开启或已暂停";
-    } else {
-      try {
-        const model = await modelFor("digest");
-        const result = await chatJson({
-          model, purpose: "source_eval_insight", subject: "source-eval:insights", promptVersion: "source-eval-insight-v1",
-          system: "你是信源质量分析助手。只基于给定统计写一段中文观察，仅供参考，不给出自动修改规则的建议，不输出 JSON 之外的内容。",
-          user: JSON.stringify({ summary: slices.slice(0, 30) }),
-          schema: z.object({ narrative: z.string().max(800) }),
-          temperature: 0.2, maxTokens: 800,
-        });
-        narrative = result.data.narrative;
-      } catch (error) {
-        narrativeError = String(error instanceof Error ? error.message : error).slice(0, 300);
-      }
-    }
-  }
   return {
     generatedAt: new Date().toISOString(),
     advisory: "只读洞察仅供参考，不会自动写入提示词、评分标准、门槛或信源包",
@@ -63,8 +39,6 @@ export async function buildInsightReport(opts: { withNarrative?: boolean } = {})
     minSample: summary.minSample,
     halfLifeDays: summary.halfLifeDays,
     slices,
-    narrative,
-    narrativeError,
   };
 }
 

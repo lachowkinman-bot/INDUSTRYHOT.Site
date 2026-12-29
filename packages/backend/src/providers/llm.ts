@@ -6,7 +6,8 @@ import type { z } from "zod";
 import { PRESETS } from "@aihot/site/models";
 import { config, credential } from "../config.ts";
 import { sha256 } from "../lib/ids.ts";
-import { assertAccepted, paidRequest, ProviderRejectedError, rejectReceivedResponse } from "./receipts.ts";
+import { assertAccepted, BudgetExceededError, paidRequest, ProviderRejectedError, rejectReceivedResponse } from "./receipts.ts";
+import { moduleModelCallsBlocked } from "../modules.ts";
 
 export interface ModelSpec {
   key: string;
@@ -130,9 +131,8 @@ export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): P
   const spec = MODELS[opts.model];
   if (!spec) throw new Error(`Unknown model ${opts.model}`);
   if (!config.modelCallsEnabled) throw new Error("Model calls are disabled (MODEL_CALLS_ENABLED=false)");
-  const { moduleModelCallsBlocked } = await import("../modules.ts");
   const paused = await moduleModelCallsBlocked();
-  if (paused) throw new Error(paused);
+  if (paused) throw new BudgetExceededError("llm", "paused", 60);
   const baseUrl = credential("models", spec.baseUrlEnv);
   const apiKey = credential("models", spec.apiKeyEnv);
   if (!baseUrl || !apiKey || !spec.model) throw new Error(`Model ${opts.model} is not configured (${spec.baseUrlEnv}, ${spec.apiKeyEnv}${spec.key === "default" ? ", LLM_MODEL" : ""})`);

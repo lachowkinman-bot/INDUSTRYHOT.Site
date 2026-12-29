@@ -36,7 +36,11 @@ export async function probeSource(source: SourceRow): Promise<ProbeResult> {
   const started = Date.now();
   try {
     if (source.kind === "mp_account" || source.kind === "external") {
-      return { ok: true, metrics: { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 } };
+      return {
+        ok: false,
+        error: `${source.kind} requires an external key or push; it cannot pass a mechanical probe`,
+        metrics: { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 },
+      };
     }
     let raw;
     if (source.kind === "rss") raw = (await fetchRss(source, { force: true })).candidates;

@@ -260,7 +260,7 @@ test("admin feedback, exposures, sampling queue and slice statistics follow the 
 
 test("public pool filters by country through pack metadata and hidden domain switches hide across the read layer", async () => {
   const sourceId = `test-display-${T}`;
-  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Display', 'rss', ${sql.json({ feedUrl: "https://d.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, tags, next_fetch_at) VALUES (${sourceId}, 'Display', 'rss', ${sql.json({ feedUrl: "https://d.example/feed.xml" } as never)}, 'T2', 'editorial', ${["ZZ"]}, '2100-01-01')`;
   await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
     VALUES (${sourceId}, 'hotel', 'ZZ', 'hotel', 'ZZ', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Display', config: {}, tier: 'T2' } as never)}, now())`;
   await addArticle(sourceId, 9, { selected: false });
@@ -269,11 +269,11 @@ test("public pool filters by country through pack metadata and hidden domain swi
   assert.ok(visible.items.some((item) => item.source.name === "Display"));
   const other = await loadPool({ channel: "all", category: null, tag: null, country: "NO", now });
   assert.equal(other.items.some((item) => item.source.name === "Display"), false);
-  const response = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_domains: ["hotel"] } });
+  const response = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: ["hotel"] } });
   assert.equal(response.statusCode, 200);
   const hidden = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
   assert.equal(hidden.items.some((item) => item.source.name === "Display"), false);
-  await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_domains: [] } });
+  await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: [] } });
   const restored = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
   assert.ok(restored.items.some((item) => item.source.name === "Display"));
 });
@@ -375,8 +375,9 @@ test("LLM nomination uses the configured model, respects pause, and runs nominat
     assert.ok(result.created >= 1, JSON.stringify(result));
     const rows = await listCandidates();
     assert.ok(rows.some((row) => row.url === feed.url && row.channel === "llm" && row.status === "candidate"));
-    const report = await buildInsightReport({ withNarrative: true });
-    assert.match(report.narrative ?? "", /观察/);
+    const report = await buildInsightReport();
+    assert.match(report.advisory, /只读洞察仅供参考/);
+    assert.equal("narrative" in report, false);
     await setSetting("model_calls_paused", true);
     const paused = await llmNominateCandidates();
     assert.equal(paused.paused, true);

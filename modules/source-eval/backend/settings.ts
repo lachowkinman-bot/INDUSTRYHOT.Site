@@ -14,9 +14,10 @@ export const DEFAULT_SETTINGS = {
   structural_confirmations: 3,
   weight_min_sample: 30,
   weight_half_life_days: 90,
-  hidden_domains: [] as string[],
+  hidden_categories: [] as string[],
   domain_auto_run: {} as Record<string, boolean>,
   imported_summary: null as unknown,
+  sync_error: null as unknown,
 };
 
 export type ModuleSettings = typeof DEFAULT_SETTINGS;

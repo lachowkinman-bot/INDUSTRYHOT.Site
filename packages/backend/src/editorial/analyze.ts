@@ -14,6 +14,7 @@ import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { SELECTION } from "@aihot/industry/selection";
 import { moduleSelectionModifier } from "../modules.ts";
+import { passesAdmissionGate } from "./gate.ts";
 import { ITEM_COPY } from "@aihot/site";
 import { sql } from "../db.ts";
 import { chatJson, ModelOutputError, type ContentPart } from "../providers/llm.ts";
@@ -496,7 +497,7 @@ export function normalizeAnalysis(run: AnalysisRun) {
   const sum = values?.length === SCORE_CALLS ? values.reduce((total, v) => total + v, 0) : null;
   const score = sum === null ? null : Math.floor(sum / SCORE_CALLS);
   const threshold = run.scores?.threshold ?? null;
-  const selected = relevance === "pass" && sum !== null && threshold !== null && sum >= threshold * SCORE_CALLS;
+  const selected = relevance === "pass" && sum !== null && threshold !== null && passesAdmissionGate(sum, threshold);
   const subjects = run.structure?.subjects ?? [];
   const tags = [...(run.structure?.tags ?? [])];
   for (const s of subjects) {
@@ -552,8 +553,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     out.selected = false;
     selectionReason = selectionModifier.reason ?? "excluded_by_module";
   } else if (selectionModifier?.factor !== undefined && selectionModifier.factor < 1 && out.selected && rawSum !== null && out.threshold !== null) {
-    const factor = Math.max(0, selectionModifier.factor);
-    if (rawSum * factor < out.threshold * SCORE_CALLS) {
+    if (!passesAdmissionGate(rawSum, out.threshold, selectionModifier.factor)) {
       out.selected = false;
       selectionReason = selectionModifier.reason ?? "downweighted_by_module";
     }

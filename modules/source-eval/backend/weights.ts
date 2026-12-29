@@ -1,7 +1,7 @@
 // Deterministic, replayable feedback weights: decayed feedback over exposures by domain/country/source.
 import { sql } from "@aihot/backend/db";
+import { boundDownweight, passesAdmissionGate } from "@aihot/backend/editorial/gate";
 import { getSettings, setSetting } from "./settings.ts";
-import { blockReason } from "./guard.ts";
 
 export interface WeightRow {
   domain: string;
@@ -52,14 +52,14 @@ function clamp(value: number, low: number, high: number) {
   return Math.max(low, Math.min(high, value));
 }
 
-/** bounded downweight factor (0.85–1.00); never boosts a source. */
+/** bounded downweight factor (0.85–1.00); never boosts a source. Delegates to the engine gate. */
 export function boundWeightFactor(value: number): number {
-  return clamp(value, 0.85, 1);
+  return boundDownweight(value, 0.85, 1);
 }
 
-/** Weighted admission rule: raw double-score sum, tier threshold ×2, factor ≤ 1. */
+/** Weighted admission rule: delegates to the same gate the engine uses for live selection. */
 export function passesWeightedGate(sum: number, threshold: number, factor: number): boolean {
-  return sum * Math.min(1, Math.max(0, factor)) >= threshold * 2;
+  return passesAdmissionGate(sum, threshold, factor);
 }
 
 function ci(p: number, n: number): [number, number] {
@@ -126,12 +126,19 @@ export async function computeWeights(now = Date.now()): Promise<{
     slices.set(keyOf("", "", "", sourceId), { domain: "", country: "", dimension: "", sourceId, exposures: 0, expWeighted: 0, pos: 0, neg: 0, useful: 0, useless: 0, inaccurate: 0, sampleCount: 0 });
   }
   const rows: WeightRow[] = [];
+  const priorStrength = 10;
   for (const agg of slices.values()) {
     const regional = region.get(`${agg.domain}\u0000${agg.country}`);
     const domainPrior = domainAgg.get(agg.domain);
-    const priorSource = regional && regional.sample >= minSample ? regional
-      : domainPrior && domainPrior.sample >= minSample ? domainPrior
-        : global.sample >= minSample ? global : null;
+    const other = (pool: { pos: number; exp: number; sample: number } | undefined) => pool
+      ? { pos: pool.pos - agg.pos, exp: pool.exp - agg.expWeighted, sample: pool.sample - agg.sampleCount }
+      : undefined;
+    const regionalOther = other(regional);
+    const domainOther = other(domainPrior);
+    const globalOther = { pos: global.pos - agg.pos, exp: global.exp - agg.expWeighted, sample: global.sample - agg.sampleCount };
+    const priorSource = regionalOther && regionalOther.sample >= minSample ? regionalOther
+      : domainOther && domainOther.sample >= minSample ? domainOther
+        : globalOther.sample >= minSample ? globalOther : null;
     const priorHit = priorSource && priorSource.exp > 0 ? priorSource.pos / priorSource.exp : 0.5;
     const priorSample = priorSource?.sample ?? 0;
     const hitRate = agg.expWeighted > 0 ? agg.pos / agg.expWeighted : 0;
@@ -140,8 +147,9 @@ export async function computeWeights(now = Date.now()): Promise<{
     const active = !settings.weight_paused && agg.sampleCount >= minSample;
     let factor = 1;
     if (active) {
-      // Bounded downweight only; a source beating its slice prior is never boosted.
-      factor = boundWeightFactor(1 + 0.5 * Math.min(0, hitRate - priorHit));
+      // Prior-shrunk hit rate, bounded downweight only; a source beating its slice prior is never boosted.
+      const smoothedHit = (agg.pos + priorHit * priorStrength) / (agg.expWeighted + priorStrength);
+      factor = boundWeightFactor(1 + 0.5 * Math.min(0, smoothedHit - priorHit));
     }
     rows.push({
       domain: agg.domain, country: agg.country, dimension: agg.dimension, sourceId: agg.sourceId,
@@ -161,8 +169,10 @@ export async function setWeightPaused(paused: boolean, actor: string) {
 
 /** Selection modifier: quarantine/pending/deprecated veto first, then the bounded feedback factor. */
 export async function selectionAdjustment(input: { sourceId: string }) {
-  const blocked = await blockReason(input.sourceId);
-  if (blocked) return { exclude: true, reason: blocked };
+  const [entry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${input.sourceId}`;
+  if (entry?.status === "deprecated") return { exclude: true, reason: "deprecated" };
+  const [state] = await sql<{ state: string; reason: string }[]>`SELECT state, reason FROM source_eval_states WHERE source_id = ${input.sourceId}`;
+  if (state?.state === "quarantined") return { exclude: true, reason: `quarantined:${state.reason}` };
   const weights = await computeWeights();
   if (weights.paused) return null;
   const rows = weights.rows.filter((row) => row.sourceId === input.sourceId && row.active && row.factor < 1);

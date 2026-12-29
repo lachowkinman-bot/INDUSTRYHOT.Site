@@ -11,7 +11,7 @@ import { deleteFeedback, ensureDailySample, feedbackStats, listFeedback, listSam
 import { feedbackSummary, selectionAdjustment, setWeightPaused } from "./backend/weights.ts";
 import { buildInsightReport, exportInsightData, importInsightData, importedSummary } from "./backend/insights.ts";
 import { enableCandidate, extractOutboundCandidates, listCandidates, listSearchProviders, llmNominateCandidates, rejectCandidate, searchProviderCandidates, submitCandidateUrl } from "./backend/candidates.ts";
-import { previewSource } from "@aihot/backend/admin/sources";
+import { loadSourceRow, probeSource } from "./backend/probe.ts";
 
 const SETTING_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 
@@ -82,12 +82,24 @@ function sourceSettingsGuard(settings: Awaited<ReturnType<typeof getSettings>>):
   return settings.auto_run_enabled ? null : "auto_run_disabled";
 }
 
+const collecting = () => process.env.COLLECT_ENABLED === "true";
+const modeling = () => process.env.MODEL_CALLS_ENABLED === "true";
+
 export const sourceEvalServer: ServerModule = {
   name: "source-eval",
   async sourcePackSync() {
-    await syncBaselinePacks();
+    try {
+      const result = await syncBaselinePacks();
+      await setSetting("sync_error", null);
+      return result;
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error).slice(0, 300);
+      await setSetting("sync_error", message);
+      return { error: message };
+    }
   },
   async sourceGuard(sourceId) {
+    if (!collecting()) return "collect_disabled";
     const settings = await getSettings();
     const auto = sourceSettingsGuard(settings);
     if (auto) return auto;
@@ -110,17 +122,17 @@ export const sourceEvalServer: ServerModule = {
     return settings.model_calls_paused ? "Model calls are paused in source-eval settings." : null;
   },
   schedules: [
-    { name: "source-eval.first-run", cron: "*/5 * * * *", run: () => runFirstRun() },
-    { name: "source-eval.reprobe", cron: "15 * * * *", run: () => dueReprobes() },
+    { name: "source-eval.first-run", cron: "*/5 * * * *", when: collecting, run: () => runFirstRun() },
+    { name: "source-eval.reprobe", cron: "15 * * * *", when: collecting, run: async () => (await getSettings()).auto_run_enabled ? dueReprobes() : [] },
     { name: "source-eval.exposures", cron: "*/30 * * * *", run: async () => ({ exposures: await recordPublicExposures(), samples: await ensureDailySample() }) },
     {
-      name: "source-eval.outbound", cron: "25 * * * *", run: async () => {
+      name: "source-eval.outbound", cron: "25 * * * *", when: collecting, run: async () => {
         const settings = await getSettings();
         return settings.auto_run_enabled ? extractOutboundCandidates() : { found: 0, created: 0 };
       },
     },
     {
-      name: "source-eval.llm-nominate", cron: "35 5 * * *", missed: "once", run: async () => {
+      name: "source-eval.llm-nominate", cron: "35 5 * * *", missed: "once", when: () => collecting() && modeling(), run: async () => {
         const settings = await getSettings();
         return settings.auto_run_enabled ? llmNominateCandidates() : { created: 0, paused: true };
       },
@@ -152,6 +164,33 @@ export const sourceEvalServer: ServerModule = {
       };
     }));
 
+    app.get("/api/admin/source-eval/coverage", adminRoute(async () => {
+      const entries = (await listPackEntries()).filter((entry) => entry.status === "active");
+      const byDomain = new Map<string, { domain: string; sources: number; countries: Set<string>; dimensions: Set<string> }>();
+      const byCountry = new Map<string, { domain: string; country: string; sources: number }>();
+      for (const entry of entries) {
+        const domain = entry.domain || "(local)";
+        const bucket = byDomain.get(domain) ?? { domain, sources: 0, countries: new Set<string>(), dimensions: new Set<string>() };
+        bucket.sources += 1;
+        if (entry.country) bucket.countries.add(entry.country);
+        if (entry.dimension) bucket.dimensions.add(entry.dimension);
+        byDomain.set(domain, bucket);
+        if (entry.country) {
+          const key = `${domain}\u0000${entry.country}`;
+          const row = byCountry.get(key) ?? { domain, country: entry.country, sources: 0 };
+          row.sources += 1;
+          byCountry.set(key, row);
+        }
+      }
+      const gaps = [...byCountry.values()].filter((row) => row.sources <= 1).sort((a, b) => a.domain.localeCompare(b.domain) || a.country.localeCompare(b.country));
+      const candidateCount = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_candidates WHERE status = 'candidate' AND NOT requires_key`;
+      return {
+        domains: [...byDomain.values()].map((bucket) => ({ domain: bucket.domain, sources: bucket.sources, countries: bucket.countries.size, dimensions: bucket.dimensions.size })),
+        gaps,
+        candidates: candidateCount[0]?.n ?? 0,
+      };
+    }));
+
     app.get("/api/admin/source-eval/sources", adminRoute(async (req) => {
       const f = q(req);
       const rows = await sourceRows(f);
@@ -170,22 +209,36 @@ export const sourceEvalServer: ServerModule = {
     app.post("/api/admin/source-eval/sources/:id/action", adminRoute(async (req, _reply, admin) => {
       const id = param(req, "id");
       const b = body<{ action?: string; state?: GuardState; reason?: string; field?: string }>(req);
-      if (b.action === "reprobe") return reprobeSource(id, admin.name);
-      if (b.action === "override") return manualOverride(id, b.state ?? "normal", b.reason ?? "manual", admin.name);
+      if (b.action === "reprobe") {
+        const result = await reprobeSource(id, admin.name);
+        await audit(admin.name, "source-eval.source.reprobe", `source:${id}`, null, null, result);
+        return result;
+      }
+      if (b.action === "override") {
+        const result = await manualOverride(id, b.state ?? "normal", b.reason ?? "manual", admin.name);
+        await audit(admin.name, "source-eval.source.override", `source:${id}`, b.reason ?? null, null, { state: result.state, reason: result.reason });
+        return result;
+      }
       if (b.action === "enable") {
         await sql`UPDATE sources SET enabled = true, updated_at = now() WHERE id = ${id}`;
+        await audit(admin.name, "source-eval.source.enable", `source:${id}`, null, null, { enabled: true });
         return { enabled: true };
       }
       if (b.action === "disable") {
         await sql`UPDATE sources SET enabled = false, updated_at = now() WHERE id = ${id}`;
+        await audit(admin.name, "source-eval.source.disable", `source:${id}`, null, null, { enabled: false });
         return { enabled: false };
       }
       if (b.action === "trial_fetch") {
-        const [source] = await sql<Record<string, unknown>[]>`SELECT * FROM sources WHERE id = ${id}`;
+        const source = await loadSourceRow(id);
         if (!source) throw Object.assign(new Error("source not found"), { statusCode: 404 });
-        return previewSource(source as never);
+        return probeSource(source);
       }
-      if (b.action === "restore_field" && b.field) return restoreOverride(id, b.field as never, admin.name);
+      if (b.action === "restore_field" && b.field) {
+        const result = await restoreOverride(id, b.field as never, admin.name);
+        await audit(admin.name, "source-eval.source.restore_field", `source:${id}`, null, null, { field: b.field, value: result });
+        return result;
+      }
       throw Object.assign(new Error("unknown action"), { statusCode: 400 });
     }));
 
@@ -197,8 +250,9 @@ export const sourceEvalServer: ServerModule = {
       packs: await listPacks(), entries: await listPackEntries(), overrides: await listOverrides(),
     })));
     app.post("/api/admin/source-eval/packs/sync", adminRoute(async (_req, _reply, admin) => {
-      void admin;
-      return syncBaselinePacks();
+      const result = await syncBaselinePacks();
+      await audit(admin.name, "source-eval.pack.sync", "source-eval:packs", null, null, result);
+      return result;
     }));
     app.post("/api/admin/source-eval/packs/resolve", adminRoute(async (req, _reply, admin) => {
       const b = body<{ sourceId?: string; field?: string; choice?: "local" | "pack" }>(req);
@@ -240,7 +294,7 @@ export const sourceEvalServer: ServerModule = {
       return result;
     }));
 
-    app.get("/api/admin/source-eval/insights", adminRoute(async (req) => buildInsightReport({ withNarrative: q(req).narrative === "1" })));
+    app.get("/api/admin/source-eval/insights", adminRoute(async () => buildInsightReport()));
     app.get("/api/admin/source-eval/insights/export", adminRoute(async () => exportInsightData()));
     app.post("/api/admin/source-eval/insights/import", adminRoute(async (req, _reply, admin) => {
       const b = body<{ data?: unknown }>(req);
@@ -256,7 +310,6 @@ export const sourceEvalServer: ServerModule = {
       return rejectCandidate(Number(param(req, "id")), b.reason ?? "rejected", admin.name);
     }));
     app.post("/api/admin/source-eval/candidates/extract", adminRoute(async () => extractOutboundCandidates()));
-    app.post("/api/admin/source-eval/candidates/llm", adminRoute(async () => llmNominateCandidates()));
     app.post("/api/admin/source-eval/candidates/search", adminRoute(async (req, _reply, admin) => {
       const b = body<{ query?: string; provider?: string; domain?: string; country?: string }>(req);
       if (!b.query) throw Object.assign(new Error("query is required"), { statusCode: 400 });
@@ -270,9 +323,9 @@ export const sourceEvalServer: ServerModule = {
         if (!SETTING_KEYS.has(key)) throw Object.assign(new Error(`unknown setting ${key}`), { statusCode: 400 });
         if (key === "weight_paused") await setWeightPaused(!!value, admin.name);
         else await setSetting(key as keyof typeof DEFAULT_SETTINGS, value as never);
-        if (key === "hidden_domains") {
-          const domains = Array.isArray(value) ? value.map(String) : [];
-          await sql`INSERT INTO settings (key, value, updated_by) VALUES ('public_hidden_domains', ${sql.json(domains as never)}, 'source-eval')
+        if (key === "hidden_categories") {
+          const categories = Array.isArray(value) ? value.map(String) : [];
+          await sql`INSERT INTO settings (key, value, updated_by) VALUES ('public_hidden_categories', ${sql.json(categories as never)}, 'source-eval')
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
         }
         await audit(admin.name, "source-eval.setting", `setting:${key}`, null, null, { key, value });

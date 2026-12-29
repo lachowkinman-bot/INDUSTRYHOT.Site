@@ -74,6 +74,8 @@ flowchart LR
 
 写好以后在 `site/modules/` 的三份清单里列上它：`index.ts` 列地址，`server.ts` 列后端，`web.ts` 列网页，没有的那份不列；再在 `site/package.json` 的 `dependencies` 里写上它。用 Docker 部署的，在 `Dockerfile` 里照着其他包加一行 `COPY modules/<名字>/package.json modules/<名字>/`。框架的代码不导入任何模块，只读这三份清单，所以合并本仓库以后的更新时，不容易和你自己的功能冲突。插口不够用时，在框架里加一个通用的插口，而不是把这个功能写进框架。
 
+本仓库自带 `modules/source-eval/`（信源检索评估）：它保有自己的表、页面、后台任务与测试，通过几项通用插口接入引擎：`sourcePackSync`（种子后同步版本化信源包）、`sourceGuard`（采集前可用性）、`onSourceFetchOutcome`（采集结果健康守卫）、`selectionModifier`（精选前隔离过滤与有界反馈降权）、`onSourceEdited`（记录本地覆盖）、`modelCallsBlocked`（后台暂停模型调用）。公开读取层只读核心 `settings` 里的 `public_hidden_categories` 与来源标签中的国家，不引用模块表；模块未安装或开关关闭时保持原行为。`scripts/seed.ts` 在插入种子后调用模块的信源包同步；同步失败记录到 `source_eval_settings.sync_error`，不阻塞站点启动。
+
 模块通过 `agent.abilities` 提供 MCP 工具。`scripts/mcp-check.ts` 始终检查完整工具集合；模块可在 `mcp.checkArgs` 中提供能在空数据库上成功的检查参数。未提供时，只有入参 schema 接受 `{}` 的工具会用 `{}` 实际调用；其余工具只检查发现，不猜参数。模块工具的业务行为由模块自己的测试验证。
 
 ## 数据库迁移
