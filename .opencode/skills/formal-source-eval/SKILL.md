@@ -14,7 +14,8 @@ This project has no TLA+/Lean/Java toolchain, so this skill checks the **real Ty
 
 ## Covered code
 
-- `modules/source-eval/backend/weights.ts`: `passedWeightedGate` (exported as `passesWeightedGate`) and `boundWeightFactor`.
+- `packages/backend/src/editorial/gate.ts`: `passesAdmissionGate` and `boundDownweight` — the same functions the live engine (`analyze.ts`) and feedback weight layer (`weights.ts`) call.
+- `modules/source-eval/backend/weights.ts`: `passesWeightedGate` and `boundWeightFactor` delegate to the engine gate.
 - Not covered (use integration tests): DB-driven exposure/feedback aggregation in `computeWeights`, settings/feature switches, selection hook integration in the engine, pack merging, guard timers. Those are exercised by `modules/source-eval/tests/source-eval.test.ts`.
 
 ## Run
@@ -33,4 +34,4 @@ To verify the checker can fail, temporarily break the real code (for example cla
 
 Record the sync commit at which the covered code was last confirmed. If `weights.ts` or the weight formula changes, update the bounds/assertions and re-run the must-fail test; then move the sync commit forward.
 
-**Sync commit:** `01539af` (after this skill is committed, update to the head that includes the final code state if changed).
+**Sync commit:** `923352b`
