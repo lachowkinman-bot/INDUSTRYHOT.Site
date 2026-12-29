@@ -105,6 +105,7 @@ export interface TimelineFilters {
   channel: ChannelKey;
   category: CategoryKey | null;
   tag: string | null;
+  country?: string | null;
 }
 
 export interface TimelineResponse {

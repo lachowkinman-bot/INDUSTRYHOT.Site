@@ -11,11 +11,14 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { sourceEvalServer } from "../server.ts";
 import { syncBaselinePacks, syncPacks, applySourceOverride, resolveConflict, type SourcePack } from "../backend/packs.ts";
 import { blockReason, getGuardState, manualOverride, recordFetchOutcome, reprobeSource, stateLog } from "../backend/guard.ts";
-import { ensureDailySample, feedbackStats, listSampling, phaseStatus, recordPublicExposures, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
+import { ensureDailySample, feedbackStats, listSampling, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
 import { computeWeights, selectionAdjustment, setWeightPaused } from "../backend/weights.ts";
+import { loadPool } from "@aihot/backend/publication/pool";
+import { getSettings } from "../backend/settings.ts";
 import { importInsightData, buildInsightReport, exportInsightData } from "../backend/insights.ts";
-import { enableCandidate, listCandidates, needsExtraKey, registerSearchProvider, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
+import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
 import { setSetting } from "../backend/settings.ts";
+import { pointModels, stub } from "../../../tests/setup.ts";
 
 installModules([sourceEvalServer]);
 const app = await buildApp();
@@ -221,6 +224,30 @@ test("admin feedback, exposures, sampling queue and slice statistics follow the 
   assert.equal(below?.active, false);
   assert.equal(below?.factor, 1);
   assert.match(below?.status ?? "", /样本不足/);
+  await setFeedback({ articleId: a2, verdict: "inaccurate", note: "测试失实", actor: "admin" });
+  const reviewed = await reviewInaccurateFeedback(a2, "已核对原文", "admin");
+  assert.ok(reviewed.reviewed_at);
+  assert.equal(reviewed.review_note, "已核对原文");
+});
+
+test("public pool filters by country through pack metadata and hidden domain switches hide across the read layer", async () => {
+  const sourceId = `test-display-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Display', 'rss', ${sql.json({ feedUrl: "https://d.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'hotel', 'ZZ', 'hotel', 'ZZ', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Display', config: {}, tier: 'T2' } as never)}, now())`;
+  await addArticle(sourceId, 9, { selected: false });
+  const now = new Date();
+  const visible = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
+  assert.ok(visible.items.some((item) => item.source.name === "Display"));
+  const other = await loadPool({ channel: "all", category: null, tag: null, country: "NO", now });
+  assert.equal(other.items.some((item) => item.source.name === "Display"), false);
+  const response = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_domains: ["hotel"] } });
+  assert.equal(response.statusCode, 200);
+  const hidden = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
+  assert.equal(hidden.items.some((item) => item.source.name === "Display"), false);
+  await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_domains: [] } });
+  const restored = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
+  assert.ok(restored.items.some((item) => item.source.name === "Display"));
 });
 
 test("weights activate only at 30 labeled samples and pause restores factor 1", async () => {
@@ -282,9 +309,54 @@ test("selection excludes quarantined sources, and the model pause switch blocks 
   assert.equal(blocked?.exclude, true);
   const response = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { model_calls_paused: true } });
   assert.equal(response.statusCode, 200);
+  const auditRows = await sql`SELECT action FROM audit_log WHERE action = 'source-eval.setting' ORDER BY id DESC LIMIT 1`;
+  assert.equal(auditRows.length, 1);
   assert.ok(await sourceEvalServer.modelCallsBlocked?.());
   await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { model_calls_paused: false } });
   assert.equal(await sourceEvalServer.modelCallsBlocked?.(), null);
+});
+
+test("outbound host extraction clusters repeated citations and skips local/example hosts", () => {
+  const hosts = extractOutboundHosts([
+    { id: "a", body_text: "see https://www.official.example.jp/news/1 and https://other.example.org/x", body_html: "" },
+    { id: "b", body_text: "again https://official.example.jp/news/2", body_html: "" },
+    { id: "c", body_text: "http://127.0.0.1:1234/secret and https://example.com/x https://example.org/y", body_html: "" },
+  ]);
+  assert.deepEqual([...hosts.keys()], ["official.example.jp"]);
+  assert.equal(hosts.get("official.example.jp")!.count, 2);
+  assert.deepEqual(hosts.get("official.example.jp")!.articles, ["a", "b"]);
+});
+
+test("LLM nomination uses the configured model, respects pause, and runs nominations through the candidate probe", async () => {
+  const feed = await localRss(rssXml(2));
+  const provider = await stub((_hit, request) => {
+    const body = JSON.parse(request.body);
+    if (String(body.messages?.[0]?.content ?? "").includes("信源质量分析助手")) {
+      return { id: "stub-insight", choices: [{ message: { content: JSON.stringify({ narrative: "观察：样本不足，暂无自动降权。" }) } }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } };
+    }
+    return {
+      id: "stub-nom",
+      choices: [{ message: { content: JSON.stringify({ candidates: [{ url: feed.url, kind: "rss", domain: "hotel", reason: "fake nomination" }] }) } }],
+      usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+    };
+  });
+  try {
+    pointModels(provider.url, ["deepseek-flash"]);
+    await setSetting("model_calls_paused", false);
+    const result = await llmNominateCandidates();
+    assert.ok(result.created >= 1, JSON.stringify(result));
+    const rows = await listCandidates();
+    assert.ok(rows.some((row) => row.url === feed.url && row.channel === "llm" && row.status === "candidate"));
+    const report = await buildInsightReport({ withNarrative: true });
+    assert.match(report.narrative ?? "", /观察/);
+    await setSetting("model_calls_paused", true);
+    const paused = await llmNominateCandidates();
+    assert.equal(paused.paused, true);
+  } finally {
+    await setSetting("model_calls_paused", false);
+    await provider.close();
+    await feed.close();
+  }
 });
 
 test("insight report is advisory, export/import is confirmed and never modifies rules", async () => {

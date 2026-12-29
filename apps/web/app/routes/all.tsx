@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { Link, redirect, useLoaderData, useNavigation, useSearchParams } from "react-router";
+import { Form, Link, redirect, useLoaderData, useNavigation, useSearchParams } from "react-router";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
 import { SITE, subjectAfter } from "@aihot/site";
@@ -73,7 +73,7 @@ export default function AllPage() {
   const f = data.filters;
   const busy = navigation.state === "loading" && navigation.location?.pathname === "/all";
   const { channel, category } = filterParams(f);
-  const keep = { channel, category };
+  const keep = { channel, category, country: f.country ?? null };
   const searchTabHref = (tab: "time" | "relevance") => {
     const sp = new URLSearchParams(params);
     sp.delete("page");
@@ -115,7 +115,23 @@ export default function AllPage() {
         <h1 className="text-[24px] font-semibold leading-[1.3] text-ink">{title ?? ALL_TITLE}</h1>
         <div className="mb-5 mt-4 flex items-center justify-between gap-4">
           <CategoryTabs base="/all" category={f.category} channel={f.channel} layoutId="all-cat-desk" className="min-w-0" />
-          <SearchField defaultValue={f.q ?? ""} keep={keep} />
+          <div className="flex items-center gap-2">
+            <Form method="get" action="/all" className="flex items-center gap-1">
+              {f.channel !== "all" && <input type="hidden" name="channel" value={f.channel} />}
+              {f.category && <input type="hidden" name="category" value={f.category} />}
+              {f.tag && <input type="hidden" name="tag" value={f.tag} />}
+              {f.q && <input type="hidden" name="q" value={f.q} />}
+              <input
+                name="country"
+                defaultValue={f.country ?? ""}
+                placeholder="国家/地区"
+                aria-label="按国家或地区筛选"
+                className="h-[42px] w-28 rounded-full bg-bg-sunk px-3 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft focus:bg-surface focus:ring-accent"
+              />
+              <button type="submit" className="h-[42px] rounded-full px-3 text-[13px] font-medium text-accent hover:bg-accent-soft">筛选国家</button>
+            </Form>
+            <SearchField defaultValue={f.q ?? ""} keep={keep} />
+          </div>
         </div>
       </div>
 

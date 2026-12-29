@@ -166,6 +166,18 @@ export default function SourceEvalAdmin() {
           {!data.sampling.rows.length && <div>今日暂无抽查条目（可先生成或等待公开内容）。</div>}
         </div>
         <div className="mt-3 text-[12.5px]">
+          <div className="font-medium">失实复核</div>
+          {data.feedback.rows.filter((row) => row.verdict === "inaccurate").slice(0, 30).map((row) => (
+            <div key={`review-${row.article_id}`} className="flex flex-wrap items-center gap-2 border-t border-line pt-1">
+              <span>{row.title ?? row.article_id} · {row.source_name} · {row.domain}/{row.country || "-"}{row.reviewed_at ? " · 已复核" : ""} {row.review_note ? `（${row.review_note}）` : ""}</span>
+              {!row.reviewed_at && (
+                <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/feedback/${row.article_id}/review`, { note: "管理员已复核" }, { success: "已标记复核" })}>标记已复核</button>
+              )}
+            </div>
+          ))}
+          {!data.feedback.rows.some((row) => row.verdict === "inaccurate") && <div>暂无失实反馈。</div>}
+        </div>
+        <div className="mt-3 text-[12.5px]">
           统计切片（{data.feedback.stats.length}）：命中率=有用/曝光，误报率=(无用+失实)/曝光
           {data.feedback.stats.slice(0, 30).map((stat, index) => (
             <div key={index} className="border-t border-line pt-1">

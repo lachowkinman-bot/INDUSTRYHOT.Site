@@ -1,4 +1,4 @@
-import { existsSync, openSync, closeSync } from "node:fs";
+import { existsSync, openSync, closeSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { EVIDENCE_ROOT, REPO_ROOT, docker, evidenceDir, freePort, waitFor } from "./lib.mjs";
@@ -84,7 +84,7 @@ if (!existsSync(path.join(REPO_ROOT, "apps/web/build/server/index.js")) || proce
 
 function start(name, script, logName) {
   const fd = openSync(path.join(dir, logName), "a");
-  const child = spawn(process.execPath, [script], { cwd: REPO_ROOT, env: { ...process.env, ...env }, detached: false, stdio: ["ignore", fd, fd] });
+  const child = spawn(process.execPath, [script], { cwd: REPO_ROOT, env: { ...process.env, ...env }, detached: true, stdio: ["ignore", fd, fd] });
   closeSync(fd);
   child.unref();
   return child.pid;

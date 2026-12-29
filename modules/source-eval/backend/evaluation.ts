@@ -2,6 +2,8 @@
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { queueProcessing } from "@aihot/backend/jobs/content";
+import { modelFor } from "@aihot/backend/editorial/models";
+import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings } from "./settings.ts";
 import { getGuardState, transitionState, reprobeSource, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
@@ -123,6 +125,28 @@ export interface PhaseBResult {
   cap: number;
 }
 
+/** Whether the scoring model's live paid-call budget is already exhausted (safe to call before queueing). */
+export async function phaseBudgetExhausted(): Promise<boolean> {
+  try {
+    const model = await modelFor("score");
+    const service = MODELS[model]?.service;
+    if (!service) return false;
+    const [budget] = await sql<{ per_minute: number; per_hour: number; per_day: number }[]>`
+      SELECT per_minute, per_hour, per_day FROM budgets WHERE service = ${service}`;
+    if (!budget) return false;
+    const [used] = await sql<{ minute: number; hour: number; day: number }[]>`
+      SELECT count(*) FILTER (WHERE started_at > now() - interval '1 minute')::int AS minute,
+             count(*) FILTER (WHERE started_at > now() - interval '1 hour')::int AS hour,
+             count(*)::int AS day
+      FROM receipt_attempts WHERE service = ${service} AND origin = 'live' AND started_at > now() - interval '1 day'`;
+    return (budget.per_minute > 0 && used!.minute >= budget.per_minute)
+      || (budget.per_hour > 0 && used!.hour >= budget.per_hour)
+      || (budget.per_day > 0 && used!.day >= budget.per_day);
+  } catch {
+    return false;
+  }
+}
+
 export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBResult> {
   const settings = await getSettings();
   const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_b', 'running', '{}'::jsonb) RETURNING id`;
@@ -157,10 +181,11 @@ export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBRe
     const selected = all.slice(0, settings.phase_b_max_items);
     selectedCount = selected.length;
     for (const row of selected) {
+      if (await phaseBudgetExhausted()) { pausedReason = "budget_exhausted"; break; }
       await queueProcessing(row.id);
       queued += 1;
     }
-    if (totalCandidates > settings.phase_b_max_items) pausedReason = "item_cap";
+    if (!pausedReason && totalCandidates > settings.phase_b_max_items) pausedReason = "item_cap";
   }
   const status = pausedReason ? "paused" : "completed";
   const progress = {
@@ -266,7 +291,8 @@ export async function setFeedback(input: { articleId: string; verdict: "useful" 
   const [row] = await sql<{ article_id: string; verdict: string; note: string; domain: string; country: string; dimension: string; source_id: string; actor: string }[]>`
     INSERT INTO source_eval_feedback (article_id, verdict, note, source_id, domain, country, dimension, actor, updated_at)
     VALUES (${input.articleId}, ${input.verdict}, ${input.note ?? ""}, ${article.source_id}, ${slice.domain}, ${slice.country}, ${slice.dimension}, ${input.actor}, now())
-    ON CONFLICT (article_id) DO UPDATE SET verdict = EXCLUDED.verdict, note = EXCLUDED.note, actor = EXCLUDED.actor, updated_at = now()
+    ON CONFLICT (article_id) DO UPDATE SET verdict = EXCLUDED.verdict, note = EXCLUDED.note, actor = EXCLUDED.actor, updated_at = now(),
+      reviewed_at = NULL, review_note = ''
     RETURNING article_id, verdict, note, domain, country, dimension, source_id, actor`;
   return row!;
 }
@@ -279,14 +305,23 @@ export async function deleteFeedback(articleId: string): Promise<boolean> {
 export async function listFeedback(limit = 100) {
   return sql<{
     article_id: string; verdict: string; note: string; source_id: string; domain: string; country: string; dimension: string;
-    actor: string; updated_at: Date; title: string | null; source_name: string;
+    actor: string; updated_at: Date; reviewed_at: Date | null; review_note: string; title: string | null; source_name: string;
   }[]>`
     SELECT f.article_id, f.verdict, f.note, f.source_id, f.domain, f.country, f.dimension, f.actor, f.updated_at,
-           p.title, src.name AS source_name
+           f.reviewed_at, f.review_note, p.title, src.name AS source_name
     FROM source_eval_feedback f
     LEFT JOIN publications p ON p.article_id = f.article_id
     LEFT JOIN sources src ON src.id = f.source_id
     ORDER BY f.updated_at DESC LIMIT ${limit}`;
+}
+
+export async function reviewInaccurateFeedback(articleId: string, note: string, actor: string) {
+  const [row] = await sql<{ article_id: string; verdict: string; reviewed_at: Date; review_note: string; actor: string }[]>`
+    UPDATE source_eval_feedback SET reviewed_at = now(), review_note = ${note}, actor = ${actor}, updated_at = now()
+    WHERE article_id = ${articleId} AND verdict = 'inaccurate'
+    RETURNING article_id, verdict, reviewed_at, review_note, actor`;
+  if (!row) throw Object.assign(new Error("inaccurate feedback not found"), { statusCode: 404 });
+  return row;
 }
 
 export interface SliceStats {

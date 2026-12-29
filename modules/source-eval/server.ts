@@ -2,11 +2,12 @@
 import type { ServerModule } from "@aihot/backend/modules";
 import { config, credential } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
+import { audit } from "@aihot/backend/audit";
 import { adminRoute, body, param, q } from "./backend/http.ts";
 import { DEFAULT_SETTINGS, getSettings, setSetting } from "./backend/settings.ts";
 import { applySourceOverride, enablePackSource, listOverrides, listPackEntries, listPacks, resolveConflict, restoreOverride, syncBaselinePacks } from "./backend/packs.ts";
 import { blockReason, dueReprobes, guardStatesFor, manualOverride, recordFetchOutcome, reprobeSource, stateLog, type GuardState } from "./backend/guard.ts";
-import { deleteFeedback, ensureDailySample, feedbackStats, listFeedback, listSampling, phaseStatus, recordPublicExposures, runFirstRun, runPhaseA, runPhaseB, setFeedback } from "./backend/evaluation.ts";
+import { deleteFeedback, ensureDailySample, feedbackStats, listFeedback, listSampling, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runFirstRun, runPhaseA, runPhaseB, setFeedback } from "./backend/evaluation.ts";
 import { feedbackSummary, selectionAdjustment, setWeightPaused } from "./backend/weights.ts";
 import { buildInsightReport, exportInsightData, importInsightData, importedSummary } from "./backend/insights.ts";
 import { enableCandidate, extractOutboundCandidates, listCandidates, listSearchProviders, llmNominateCandidates, rejectCandidate, searchProviderCandidates, submitCandidateUrl } from "./backend/candidates.ts";
@@ -202,12 +203,16 @@ export const sourceEvalServer: ServerModule = {
     app.post("/api/admin/source-eval/packs/resolve", adminRoute(async (req, _reply, admin) => {
       const b = body<{ sourceId?: string; field?: string; choice?: "local" | "pack" }>(req);
       if (!b.sourceId || !b.field || !b.choice) throw Object.assign(new Error("sourceId, field and choice are required"), { statusCode: 400 });
-      return resolveConflict(b.sourceId, b.field, b.choice, admin.name);
+      const result = await resolveConflict(b.sourceId, b.field, b.choice, admin.name);
+      await audit(admin.name, "source-eval.pack.resolve", `source:${b.sourceId}`, null, null, { field: b.field, choice: b.choice });
+      return result;
     }));
     app.post("/api/admin/source-eval/packs/enable", adminRoute(async (req, _reply, admin) => {
       const b = body<{ sourceId?: string }>(req);
       if (!b.sourceId) throw Object.assign(new Error("sourceId is required"), { statusCode: 400 });
-      return enablePackSource(b.sourceId, admin.name);
+      const result = await enablePackSource(b.sourceId, admin.name);
+      await audit(admin.name, "source-eval.pack.enable", `source:${b.sourceId}`, null, null, { sourceId: b.sourceId });
+      return result;
     }));
 
     app.get("/api/admin/source-eval/feedback", adminRoute(async () => ({ rows: await listFeedback(), stats: await feedbackStats() })));
@@ -217,6 +222,12 @@ export const sourceEvalServer: ServerModule = {
       return setFeedback({ articleId: b.articleId, verdict: b.verdict, note: b.note, actor: admin.name });
     }));
     app.delete("/api/admin/source-eval/feedback/:articleId", adminRoute(async (req) => ({ deleted: await deleteFeedback(param(req, "articleId")) })));
+    app.post("/api/admin/source-eval/feedback/:articleId/review", adminRoute(async (req, _reply, admin) => {
+      const b = body<{ note?: string }>(req);
+      const result = await reviewInaccurateFeedback(param(req, "articleId"), b.note ?? "已复核", admin.name);
+      await audit(admin.name, "source-eval.feedback.review", `content:${param(req, "articleId")}`, b.note ?? null, null, result);
+      return result;
+    }));
     app.get("/api/admin/source-eval/sampling", adminRoute(async () => ({ rows: await listSampling() })));
     app.post("/api/admin/source-eval/sampling/ensure", adminRoute(async () => ({ created: await ensureDailySample() })));
     app.post("/api/admin/source-eval/exposures/collect", adminRoute(async () => ({ recorded: await recordPublicExposures() })));
@@ -224,7 +235,9 @@ export const sourceEvalServer: ServerModule = {
     app.get("/api/admin/source-eval/weights", adminRoute(async () => feedbackSummary()));
     app.post("/api/admin/source-eval/weights/pause", adminRoute(async (req, _reply, admin) => {
       const b = body<{ paused?: boolean }>(req);
-      return setWeightPaused(!!b.paused, admin.name);
+      const result = await setWeightPaused(!!b.paused, admin.name);
+      await audit(admin.name, "source-eval.weights.pause", "source-eval:weights", null, null, result);
+      return result;
     }));
 
     app.get("/api/admin/source-eval/insights", adminRoute(async (req) => buildInsightReport({ withNarrative: q(req).narrative === "1" })));
@@ -250,18 +263,19 @@ export const sourceEvalServer: ServerModule = {
       return searchProviderCandidates({ query: b.query, provider: b.provider, domain: b.domain, country: b.country }, admin.name);
     }));
 
-    app.post("/api/admin/source-eval/settings", adminRoute(async (req) => {
+    app.post("/api/admin/source-eval/settings", adminRoute(async (req, _reply, admin) => {
       const b = body<Record<string, unknown>>(req);
       const updated: string[] = [];
       for (const [key, value] of Object.entries(b)) {
         if (!SETTING_KEYS.has(key)) throw Object.assign(new Error(`unknown setting ${key}`), { statusCode: 400 });
-        if (key === "weight_paused") await setWeightPaused(!!value, "admin");
+        if (key === "weight_paused") await setWeightPaused(!!value, admin.name);
         else await setSetting(key as keyof typeof DEFAULT_SETTINGS, value as never);
         if (key === "hidden_domains") {
           const domains = Array.isArray(value) ? value.map(String) : [];
           await sql`INSERT INTO settings (key, value, updated_by) VALUES ('public_hidden_domains', ${sql.json(domains as never)}, 'source-eval')
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
         }
+        await audit(admin.name, "source-eval.setting", `setting:${key}`, null, null, { key, value });
         updated.push(key);
       }
       return { updated, settings: await getSettings() };

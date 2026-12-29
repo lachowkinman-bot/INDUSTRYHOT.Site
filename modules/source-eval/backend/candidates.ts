@@ -138,11 +138,11 @@ export async function rejectCandidate(id: number, reason: string, actor: string)
   return updated;
 }
 
-/** Extract external domains cited in recently stored article bodies as outbound candidates (no model calls). */
-export async function extractOutboundCandidates(limit = 10): Promise<{ found: number; created: number }> {
-  const rows = await sql<{ id: string; url: string; body_text: string | null; body_html: string | null }[]>`
-    SELECT id, url, body_text, body_html FROM articles
-    WHERE coalesce(body_text, body_html, '') ~* 'https?://' ORDER BY id DESC LIMIT 100`;
+/** Extract repeated external domains cited in article text; pure, no model calls. */
+export function extractOutboundHosts(
+  rows: Array<{ id: string; url?: string; body_text: string | null; body_html: string | null }>,
+  minCitations = 2,
+): Map<string, { count: number; articles: string[] }> {
   const counts = new Map<string, { count: number; articles: string[] }>();
   for (const row of rows) {
     const text = `${row.body_text ?? ""} ${row.body_html ?? ""}`;
@@ -155,6 +155,16 @@ export async function extractOutboundCandidates(limit = 10): Promise<{ found: nu
       counts.set(host, entry);
     }
   }
+  for (const [host, entry] of [...counts]) if (entry.count < minCitations) counts.delete(host);
+  return counts;
+}
+
+/** Extract external domains cited in recently stored article bodies as outbound candidates (no model calls). */
+export async function extractOutboundCandidates(limit = 10): Promise<{ found: number; created: number }> {
+  const rows = await sql<{ id: string; url: string; body_text: string | null; body_html: string | null }[]>`
+    SELECT id, url, body_text, body_html FROM articles
+    WHERE coalesce(body_text, body_html, '') ~* 'https?://' ORDER BY id DESC LIMIT 100`;
+  const counts = extractOutboundHosts(rows, 2);
   const existingHosts = new Set((await sql<{ config: Record<string, unknown> }[]>`SELECT config FROM sources`).flatMap((row) => {
     const raw = row.config.feedUrl ?? row.config.url;
     if (typeof raw !== "string") return [];
