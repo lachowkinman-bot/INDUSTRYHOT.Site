@@ -11,7 +11,7 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { sourceEvalServer } from "../server.ts";
 import { syncBaselinePacks, syncPacks, applySourceOverride, resolveConflict, type SourcePack } from "../backend/packs.ts";
 import { blockReason, getGuardState, manualOverride, recordFetchOutcome, reprobeSource, stateLog } from "../backend/guard.ts";
-import { ensureDailySample, feedbackStats, listSampling, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
+import { ensureDailySample, feedbackStats, listSampling, phaseBudgetExhausted, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
 import { computeWeights, selectionAdjustment, setWeightPaused } from "../backend/weights.ts";
 import { loadPool } from "@aihot/backend/publication/pool";
 import { getSettings } from "../backend/settings.ts";
@@ -197,6 +197,34 @@ test("Phase B evaluates only normal/degraded sources, respects per-source and gl
   assert.equal(result.reason, "item_cap");
   assert.equal(result.selected, 1);
   assert.equal(result.queued, 1);
+});
+
+test("Phase B pauses with budget_exhausted when the scoring model budget is spent", async () => {
+  const sourceId = `test-budget-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Budget', 'rss', ${sql.json({ feedUrl: "https://budget.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'testdomain', 'BC', 'testdomain', 'BC', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Budget', config: {}, tier: 'T2' } as never)}, now())`;
+  await addArticle(sourceId, 0);
+  const [saved] = await sql<{ per_minute: number; per_hour: number; per_day: number }[]>`SELECT per_minute, per_hour, per_day FROM budgets WHERE service = 'zhipu'`;
+  await sql`INSERT INTO budgets (service, per_minute, per_hour, per_day, note) VALUES ('zhipu', 1000, 1000, 1, 'test')
+    ON CONFLICT (service) DO UPDATE SET per_minute = 1000, per_hour = 1000, per_day = 1`;
+  const [receipt] = await sql<{ id: number }[]>`INSERT INTO receipts (logical_key, service, purpose, subject, status)
+    VALUES (${`budget-${T}`}, 'zhipu', 'score_article', ${`test:${T}`}, 'completed') RETURNING id`;
+  await sql`INSERT INTO receipt_attempts (receipt_id, attempt, service, origin, status, started_at)
+    VALUES (${receipt!.id}, 1, 'zhipu', 'live', 'received', now())`;
+  try {
+    assert.equal(await phaseBudgetExhausted(), true);
+    await setSetting("model_calls_paused", false);
+    await setSetting("phase_b_max_items", 200);
+    const result = await runPhaseB({ actor: "test" });
+    assert.equal(result.status, "paused");
+    assert.equal(result.reason, "budget_exhausted");
+    assert.equal(result.queued, 0);
+  } finally {
+    if (saved) await sql`UPDATE budgets SET per_minute = ${saved.per_minute}, per_hour = ${saved.per_hour}, per_day = ${saved.per_day} WHERE service = 'zhipu'`;
+    else await sql`DELETE FROM budgets WHERE service = 'zhipu'`;
+    await sql`DELETE FROM receipts WHERE logical_key = ${`budget-${T}`}`;
+  }
 });
 
 test("admin feedback, exposures, sampling queue and slice statistics follow the agreed formulas", async () => {

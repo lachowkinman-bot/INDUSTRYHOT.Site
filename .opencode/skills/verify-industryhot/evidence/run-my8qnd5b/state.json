@@ -1,0 +1,15 @@
+{
+  "run": "run-my8qnd5b",
+  "dir": "F:\\INDUSTRYHOT.Site\\.opencode\\skills\\verify-industryhot\\evidence\\run-my8qnd5b",
+  "pgName": "industryhot-verify-pg-run-my8qnd5b",
+  "pgPort": 3630,
+  "apiPort": 3631,
+  "webPort": 3632,
+  "apiPid": 27928,
+  "webPid": 26148,
+  "baseUrl": "http://127.0.0.1:3632",
+  "apiUrl": "http://127.0.0.1:3631",
+  "env": {
+    "DATABASE_URL": "postgres://aihot:verifypass@127.0.0.1:3630/aihot_verify"
+  }
+}
