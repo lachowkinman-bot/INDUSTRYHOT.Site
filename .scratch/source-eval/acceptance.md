@@ -9,18 +9,30 @@
   - Windows Node HTTP header process assertion in `outbound-headers.standalone.test.ts`.
   - Playwright browser binaries missing for web browser tests.
   - Full-suite concurrency flakes whose files pass when run individually (`topics`, `share-image-warm`, `reports`, `hot`, `reading-group-performance`, `recall-cache`, `receipt-shutdown`, `translate-shutdown`).
-  - Business gates remain enforced: typecheck, web build, source-pack lint, module behavior tests (15/15), architecture tests, real-app verification, formal bounded check.
+  - Business gates remain enforced: typecheck, web build, source-pack lint, module behavior tests, architecture tests, real-app verification, formal bounded check.
 - **L4 Lean toolchain — environment unverified / WAIVED (user explicit):** User confirmed the Lean toolchain may be marked environment-unverified/waived if it does not affect the app running and current tools provide an equivalent degree of verification quality. Recorded as `WAIVED (environment, user explicit, 2026-12-30)` for the Lean CLI check only; the executable bounded exhaustive verification `formal-source-eval` passed (406,425 inputs, must-fail proven).
 
-## Evidence at head `19ac80f` (plus L5 review commits to follow)
+## L5 independent reviews (Muse Ember 1.1)
+
+Round-1 Standards review (`ses_d3bf72adeffeBccRgCagQb7Gtm`, head `c2be828`) and Spec review (`ses_d3bf72adcffeQNDuYaVbduTO2N`, head `c2be828`) completed with findings; subsequent fixes are in commits `923352b`, `c2be828`, `4d30c32`.
+
+Interrogate round (4 adversaries, head `c2be828`/working tree):
+- Adversary A state/retries: `ses_d3bed67a3ffeuPqpo9G0xwStoN` — findings on blocked guard recovery, race conditions, Phase A mutual exclusion/resume, Phase B TOCTOU/resume/crashed-run, pre-analysis quarantine skip.
+- Adversary B spec/functional: `ses_d3bed67a1fferLE8jhetoBoL1d` — findings on first-install pack baseline, pre-existing local override adoption, Phase A guard rules, runtime network state, feedback exposure stats, URL normalization, outbound slice, LLM button, pending/deprecated enable, pack tier publication update, admin filters.
+- Adversary C integrity/security: `ses_d3bed679fffe00u2wBi9rNIEw9` — findings on manual fetch valve bypass, settings partial/validation, feedback audit, nonexistent source success, Phase B auto-resume, plus checked auth/migrations/secrets.
+- Adversary D UI/API edges: `ses_d3bed679effeIoBR0fnlQRgR41` — findings on hidden-category leaks in detail/markdown/OG/availability, timeline country, first-party from current tier, single-source badge, settings validation, weight min sample, nonexistent enable/disable, malformed id/query inputs.
+
+Fixes applied in `4d30c32` (guard serialization/advisory locks + blocked-state preservation + Phase A unified guard + recovery; Phase B allowance/resume/waiting/crashed handling; pre-analysis quarantine skip; hidden display scope in detail/OG/availability; timeline country; current-tier firstParty and honest source badge; settings atomic validation; feedback stats exposure-only + audit; source existence and pending/deprecated enable; global baseline and pre-existing override adoption; tier first_party + republish re-derivation; URL-normalized candidate dedupe; outbound slice; admin UI filters/coverage/exports).
+
+## Evidence at head `4d30c32` (+ final commit)
 
 - `npm run typecheck` — exit 0
 - `npm run build -w @aihot/web` — exit 0
 - `npm run lint:source-eval` — `packs: 84, sources: 190, compliance: 100, problems: []`
-- `modules/source-eval/tests/source-eval.test.ts` — 15/15 pass (includes Phase B `budget_exhausted` integration test)
+- `modules/source-eval/tests/source-eval.test.ts` — 18/18 pass (includes blocked-state recovery, Phase B resume and budget_exhausted, settings validation, hidden detail/availability)
 - `modules/source-eval/tests/invariants.standalone.test.ts` — 3/3 pass
-- `tests/architecture.test.ts` + targeted regression set — pass (59/60 in one run; `outbound-protocol` passes 4/4 with Git `usr/bin` on PATH)
-- Full `npm test` — 764 tests / 746 pass / 15 environment-baseline failures (WAIVED above)
-- Real-app verification `verify-industryhot` — launch/doctor/drive/stop pass; committed evidence `.opencode/skills/verify-industryhot/evidence/run-my8qnd5b/drive.json`
+- `tests/architecture.test.ts` + targeted regression set (`publication`, `pool-relevance`, `public-categories`, `source-health`, `topics`, `reports`) — 66/66 pass
+- Full `npm test` at earlier head — 764 tests / 746 pass / 15 environment-baseline failures (WAIVED above; see prior log `C:\Users\Kinman\AppData\Local\Temp\opencode\source-eval-full-test.log`)
+- Real-app verification `verify-industryhot` — launch/doctor/drive/stop pass; evidence `.opencode/skills/verify-industryhot/evidence/run-my9c4esu/drive.json` (local run artifacts are gitignored; drive.json committed)
 - Formal `formal-source-eval` — `checked: 406425`, ok true; must-fail proven earlier
-- L5 reviews — pending/recorded below after Muse Ember runs
+- Release state: not requested
