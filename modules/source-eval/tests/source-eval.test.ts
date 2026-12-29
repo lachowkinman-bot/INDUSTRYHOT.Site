@@ -10,10 +10,12 @@ import { sha256 } from "@aihot/backend/lib/ids";
 import { buildApp } from "../../../apps/api/src/app.ts";
 import { sourceEvalServer } from "../server.ts";
 import { syncBaselinePacks, syncPacks, applySourceOverride, resolveConflict, type SourcePack } from "../backend/packs.ts";
-import { blockReason, getGuardState, manualOverride, recordFetchOutcome, reprobeSource, stateLog } from "../backend/guard.ts";
+import { applyProbeOutcome, blockReason, getGuardState, manualOverride, recordFetchOutcome, reprobeSource, stateLog } from "../backend/guard.ts";
 import { ensureDailySample, feedbackStats, listSampling, phaseBudgetExhausted, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
 import { computeWeights, selectionAdjustment, setWeightPaused } from "../backend/weights.ts";
 import { loadPool } from "@aihot/backend/publication/pool";
+import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detail";
+import { itemAvailability } from "@aihot/backend/publication/availability";
 import { getSettings } from "../backend/settings.ts";
 import { importInsightData, buildInsightReport, exportInsightData } from "../backend/insights.ts";
 import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
@@ -100,6 +102,9 @@ test("baseline packs import all nine-domain sources and repeat sync is idempoten
 });
 
 test("pack upgrades preserve local overrides, show conflicts, queue new sources and quarantine removed ones", async () => {
+  await sql`DELETE FROM source_eval_pack_entries`;
+  await sql`DELETE FROM source_eval_packs`;
+  await sql`DELETE FROM source_eval_overrides`;
   const source = (id: string, name: string, url: string): SourcePack["sources"][number] => ({
     id, name, kind: "rss", config: { feedUrl: url }, tier: "T1", tags: ["酒店"], participation_mode: "editorial", interval_minutes: 120,
   });
@@ -159,6 +164,57 @@ test("health guard isolates only structural failures after confirmation and rest
   } finally {
     await feed.close();
   }
+});
+
+test("blocked guard states stay blocked until the recovery rule is met", async () => {
+  const sourceId = `test-blocked-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Blocked', 'rss', ${sql.json({ feedUrl: "https://blocked.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await manualOverride(sourceId, "quarantined", "structural_failure", "tester");
+  await recordFetchOutcome({ sourceId, status: "ok", found: 0 });
+  assert.equal((await getGuardState(sourceId)).state, "quarantined");
+  await recordFetchOutcome({ sourceId, status: "ok", found: 2 });
+  assert.equal((await getGuardState(sourceId)).state, "quarantined", "one fetch pass is not enough");
+  await recordFetchOutcome({ sourceId, status: "ok", found: 0 });
+  assert.equal((await getGuardState(sourceId)).state, "quarantined");
+  const probe = { ok: true, metrics: { httpStatus: 200, items: 2, undated: 0, duplicates: 0, selectorHits: 2, sampleTitles: [], ms: 1 } };
+  const once = await applyProbeOutcome(sourceId, probe, { actor: "test" });
+  assert.equal(once.state, "quarantined");
+  assert.equal(once.recovery_streak, 1);
+  assert.equal((await applyProbeOutcome(sourceId, probe, { actor: "test" })).state, "normal");
+  await manualOverride(sourceId, "pending_review", "network_unreachable", "tester");
+  await recordFetchOutcome({ sourceId, status: "failed", found: 0, error: "ECONNREFUSED" });
+  assert.equal((await getGuardState(sourceId)).state, "pending_review");
+});
+
+test("Phase B resume skips already processed articles", async () => {
+  const sourceId = `test-resume-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Resume', 'rss', ${sql.json({ feedUrl: "https://resume.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'testdomain', 'RS', 'testdomain', 'RS', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Resume', config: {}, tier: 'T2' } as never)}, now())`;
+  for (let i = 0; i < 3; i += 1) await addArticle(sourceId, i);
+  await setSetting("phase_b_per_source", 2);
+  await setSetting("phase_b_max_items", 1);
+  const first = await runPhaseB({ actor: "test" });
+  assert.equal(first.status, "paused");
+  assert.equal(first.reason, "item_cap");
+  assert.equal(first.queued, 1);
+  const [queued] = await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id = ${sourceId} AND processing_queued_at IS NOT NULL`;
+  assert.ok(queued);
+  await sql`UPDATE articles SET processing_state = 'analyzed', processing_queued_at = NULL WHERE id = ${queued!.id}`;
+  await setSetting("phase_b_max_items", 200);
+  const resumed = await runPhaseB({ actor: "test" });
+  assert.equal(resumed.queued, 2, "resume queues only the remaining unprocessed items");
+});
+
+test("settings endpoint validates atomically before applying anything", async () => {
+  const before = await getSettings();
+  const bad = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { auto_run_enabled: !before.auto_run_enabled, bogus_key: 1 } });
+  assert.equal(bad.statusCode, 400);
+  assert.equal((await getSettings()).auto_run_enabled, before.auto_run_enabled);
+  const badType = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: "hotel" } });
+  assert.equal(badType.statusCode, 400);
+  const badMin = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { weight_min_sample: 0 } });
+  assert.equal(badMin.statusCode, 400);
 });
 
 test("Phase A diagnoses all enabled sources without model calls and marks audit sources for review", async () => {
@@ -263,7 +319,7 @@ test("public pool filters by country through pack metadata and hidden domain swi
   await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, tags, next_fetch_at) VALUES (${sourceId}, 'Display', 'rss', ${sql.json({ feedUrl: "https://d.example/feed.xml" } as never)}, 'T2', 'editorial', ${["ZZ"]}, '2100-01-01')`;
   await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
     VALUES (${sourceId}, 'hotel', 'ZZ', 'hotel', 'ZZ', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Display', config: {}, tier: 'T2' } as never)}, now())`;
-  await addArticle(sourceId, 9, { selected: false });
+  const displayArticle = await addArticle(sourceId, 9, { selected: false });
   const now = new Date();
   const visible = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
   assert.ok(visible.items.some((item) => item.source.name === "Display"));
@@ -273,9 +329,13 @@ test("public pool filters by country through pack metadata and hidden domain swi
   assert.equal(response.statusCode, 200);
   const hidden = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
   assert.equal(hidden.items.some((item) => item.source.name === "Display"), false);
+  assert.equal((await loadItemDetail(displayArticle, "zh", now)).kind, "not_found");
+  assert.equal(await exportMarkdown(displayArticle), null);
+  assert.equal((await itemAvailability([displayArticle]))[displayArticle]?.status, "unavailable");
   await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: [] } });
   const restored = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
   assert.ok(restored.items.some((item) => item.source.name === "Display"));
+  assert.equal((await loadItemDetail(displayArticle, "zh", now)).kind, "found");
 });
 
 test("weights activate only at 30 labeled samples and pause restores factor 1", async () => {

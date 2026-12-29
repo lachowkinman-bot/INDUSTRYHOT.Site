@@ -3,6 +3,7 @@ import type { ServerModule } from "@aihot/backend/modules";
 import { config, credential } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { audit } from "@aihot/backend/audit";
+import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { adminRoute, body, param, q } from "./backend/http.ts";
 import { DEFAULT_SETTINGS, getSettings, setSetting } from "./backend/settings.ts";
 import { applySourceOverride, enablePackSource, listOverrides, listPackEntries, listPacks, resolveConflict, restoreOverride, syncBaselinePacks } from "./backend/packs.ts";
@@ -13,7 +14,63 @@ import { buildInsightReport, exportInsightData, importInsightData, importedSumma
 import { enableCandidate, extractOutboundCandidates, listCandidates, listSearchProviders, llmNominateCandidates, rejectCandidate, searchProviderCandidates, submitCandidateUrl } from "./backend/candidates.ts";
 import { loadSourceRow, probeSource } from "./backend/probe.ts";
 
-const SETTING_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
+const NON_USER_SETTINGS = new Set(["imported_summary", "sync_error"]);
+const SETTING_KEYS = new Set(Object.keys(DEFAULT_SETTINGS).filter((key) => !NON_USER_SETTINGS.has(key)));
+const BOOL_SETTINGS = new Set(["auto_run_enabled", "model_calls_paused", "weight_paused"]);
+const INT_RANGES: Record<string, [number, number]> = {
+  phase_a_concurrency: [1, 32],
+  phase_a_timeout_ms: [500, 600_000],
+  phase_b_per_source: [1, 50],
+  phase_b_window_days: [1, 365],
+  phase_b_max_items: [1, 5000],
+  sample_quota_per_domain: [0, 100],
+  structural_confirmations: [1, 20],
+  weight_min_sample: [1, 1000],
+  weight_half_life_days: [1, 3650],
+};
+const CATEGORY_SET = new Set<string>(CATEGORY_KEYS);
+
+function badSetting(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 400 });
+}
+
+function validateSettingsPayload(payload: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(payload)) {
+    if (!SETTING_KEYS.has(key)) badSetting(`unknown setting ${key}`);
+    if (BOOL_SETTINGS.has(key)) {
+      if (typeof value !== "boolean") badSetting(`${key} must be boolean`);
+      continue;
+    }
+    if (key in INT_RANGES) {
+      const [min, max] = INT_RANGES[key]!;
+      if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+        badSetting(`${key} must be an integer between ${min} and ${max}`);
+      }
+      continue;
+    }
+    if (key === "hidden_categories") {
+      if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && CATEGORY_SET.has(item))) {
+        badSetting("hidden_categories must be an array of category keys");
+      }
+      continue;
+    }
+    if (key === "domain_auto_run") {
+      if (!value || typeof value !== "object" || Array.isArray(value) || !Object.values(value as Record<string, unknown>).every((item) => typeof item === "boolean")) {
+        badSetting("domain_auto_run must map domain keys to booleans");
+      }
+    }
+  }
+}
+
+function requireCollecting(): void {
+  if (!collecting()) throw Object.assign(new Error("COLLECT_ENABLED=false：采集总闸关闭，不能执行抓取或诊断"), { statusCode: 409 });
+}
+
+function intParam(req: Parameters<typeof param>[0], name = "id"): number {
+  const raw = param(req, name);
+  if (!/^\d+$/.test(raw)) throw Object.assign(new Error("invalid integer id"), { statusCode: 400 });
+  return Number(raw);
+}
 
 async function sourceRows(filters: Record<string, string | undefined>) {
   const [sources, entries, states, diagnoses, stats] = await Promise.all([
@@ -121,6 +178,13 @@ export const sourceEvalServer: ServerModule = {
     const settings = await getSettings();
     return settings.model_calls_paused ? "Model calls are paused in source-eval settings." : null;
   },
+  async analysisPrecheck(input) {
+    const [entry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${input.sourceId}`;
+    if (entry?.status === "deprecated") return { skip: true, reason: "deprecated_source" };
+    const [state] = await sql<{ state: string; reason: string }[]>`SELECT state, reason FROM source_eval_states WHERE source_id = ${input.sourceId}`;
+    if (state?.state === "quarantined") return { skip: true, reason: `quarantined:${state.reason}` };
+    return null;
+  },
   schedules: [
     { name: "source-eval.first-run", cron: "*/5 * * * *", when: collecting, run: () => runFirstRun() },
     { name: "source-eval.reprobe", cron: "15 * * * *", when: collecting, run: async () => (await getSettings()).auto_run_enabled ? dueReprobes() : [] },
@@ -209,32 +273,47 @@ export const sourceEvalServer: ServerModule = {
     app.post("/api/admin/source-eval/sources/:id/action", adminRoute(async (req, _reply, admin) => {
       const id = param(req, "id");
       const b = body<{ action?: string; state?: GuardState; reason?: string; field?: string }>(req);
+      const [existing] = await sql<{ id: string }[]>`SELECT id FROM sources WHERE id = ${id}`;
+      const [packEntry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${id}`;
+      if (!existing && !packEntry) throw Object.assign(new Error("source not found"), { statusCode: 404 });
       if (b.action === "reprobe") {
+        requireCollecting();
         const result = await reprobeSource(id, admin.name);
+        if (!result) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         await audit(admin.name, "source-eval.source.reprobe", `source:${id}`, null, null, result);
         return result;
       }
       if (b.action === "override") {
+        if (!existing) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         const result = await manualOverride(id, b.state ?? "normal", b.reason ?? "manual", admin.name);
         await audit(admin.name, "source-eval.source.override", `source:${id}`, b.reason ?? null, null, { state: result.state, reason: result.reason });
         return result;
       }
       if (b.action === "enable") {
-        await sql`UPDATE sources SET enabled = true, updated_at = now() WHERE id = ${id}`;
+        if (packEntry && packEntry.status !== "active") {
+          const result = await enablePackSource(id, admin.name);
+          await audit(admin.name, "source-eval.pack.enable", `source:${id}`, null, null, { sourceId: id });
+          return result;
+        }
+        const rows = await sql<{ id: string }[]>`UPDATE sources SET enabled = true, updated_at = now() WHERE id = ${id} RETURNING id`;
+        if (!rows.length) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         await audit(admin.name, "source-eval.source.enable", `source:${id}`, null, null, { enabled: true });
         return { enabled: true };
       }
       if (b.action === "disable") {
-        await sql`UPDATE sources SET enabled = false, updated_at = now() WHERE id = ${id}`;
+        const rows = await sql<{ id: string }[]>`UPDATE sources SET enabled = false, updated_at = now() WHERE id = ${id} RETURNING id`;
+        if (!rows.length) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         await audit(admin.name, "source-eval.source.disable", `source:${id}`, null, null, { enabled: false });
         return { enabled: false };
       }
       if (b.action === "trial_fetch") {
+        requireCollecting();
         const source = await loadSourceRow(id);
         if (!source) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         return probeSource(source);
       }
       if (b.action === "restore_field" && b.field) {
+        if (!existing) throw Object.assign(new Error("source not found"), { statusCode: 404 });
         const result = await restoreOverride(id, b.field as never, admin.name);
         await audit(admin.name, "source-eval.source.restore_field", `source:${id}`, null, null, { field: b.field, value: result });
         return result;
@@ -242,9 +321,15 @@ export const sourceEvalServer: ServerModule = {
       throw Object.assign(new Error("unknown action"), { statusCode: 400 });
     }));
 
-    app.post("/api/admin/source-eval/run/phase-a", adminRoute(async (_req, _reply, admin) => runPhaseA({ actor: admin.name })));
+    app.post("/api/admin/source-eval/run/phase-a", adminRoute(async (_req, _reply, admin) => {
+      requireCollecting();
+      return runPhaseA({ actor: admin.name });
+    }));
     app.post("/api/admin/source-eval/run/phase-b", adminRoute(async (_req, _reply, admin) => runPhaseB({ actor: admin.name })));
-    app.post("/api/admin/source-eval/run/first-run", adminRoute(async () => runFirstRun()));
+    app.post("/api/admin/source-eval/run/first-run", adminRoute(async () => {
+      requireCollecting();
+      return runFirstRun();
+    }));
 
     app.get("/api/admin/source-eval/packs", adminRoute(async () => ({
       packs: await listPacks(), entries: await listPackEntries(), overrides: await listOverrides(),
@@ -273,9 +358,15 @@ export const sourceEvalServer: ServerModule = {
     app.post("/api/admin/source-eval/feedback", adminRoute(async (req, _reply, admin) => {
       const b = body<{ articleId?: string; verdict?: "useful" | "useless" | "inaccurate"; note?: string }>(req);
       if (!b.articleId || !b.verdict) throw Object.assign(new Error("articleId and verdict are required"), { statusCode: 400 });
-      return setFeedback({ articleId: b.articleId, verdict: b.verdict, note: b.note, actor: admin.name });
+      const result = await setFeedback({ articleId: b.articleId, verdict: b.verdict, note: b.note, actor: admin.name });
+      await audit(admin.name, "source-eval.feedback.set", `content:${b.articleId}`, b.note ?? null, null, result);
+      return result;
     }));
-    app.delete("/api/admin/source-eval/feedback/:articleId", adminRoute(async (req) => ({ deleted: await deleteFeedback(param(req, "articleId")) })));
+    app.delete("/api/admin/source-eval/feedback/:articleId", adminRoute(async (req, _reply, admin) => {
+      const deleted = await deleteFeedback(param(req, "articleId"));
+      if (deleted) await audit(admin.name, "source-eval.feedback.delete", `content:${param(req, "articleId")}`, null, null, { deleted: true });
+      return { deleted };
+    }));
     app.post("/api/admin/source-eval/feedback/:articleId/review", adminRoute(async (req, _reply, admin) => {
       const b = body<{ note?: string }>(req);
       const result = await reviewInaccurateFeedback(param(req, "articleId"), b.note ?? "已复核", admin.name);
@@ -303,14 +394,21 @@ export const sourceEvalServer: ServerModule = {
     app.get("/api/admin/source-eval/insights/imported", adminRoute(async () => ({ summary: await importedSummary() })));
 
     app.get("/api/admin/source-eval/candidates", adminRoute(async (req) => ({ rows: await listCandidates(q(req).status), providers: listSearchProviders() })));
-    app.post("/api/admin/source-eval/candidates/url", adminRoute(async (req, _reply, admin) => submitCandidateUrl(body(req), admin.name)));
-    app.post("/api/admin/source-eval/candidates/:id/enable", adminRoute(async (req, _reply, admin) => enableCandidate(Number(param(req, "id")), admin.name)));
+    app.post("/api/admin/source-eval/candidates/url", adminRoute(async (req, _reply, admin) => {
+      requireCollecting();
+      return submitCandidateUrl(body(req), admin.name);
+    }));
+    app.post("/api/admin/source-eval/candidates/:id/enable", adminRoute(async (req, _reply, admin) => enableCandidate(intParam(req), admin.name)));
     app.post("/api/admin/source-eval/candidates/:id/reject", adminRoute(async (req, _reply, admin) => {
       const b = body<{ reason?: string }>(req);
-      return rejectCandidate(Number(param(req, "id")), b.reason ?? "rejected", admin.name);
+      return rejectCandidate(intParam(req), b.reason ?? "rejected", admin.name);
     }));
-    app.post("/api/admin/source-eval/candidates/extract", adminRoute(async () => extractOutboundCandidates()));
+    app.post("/api/admin/source-eval/candidates/extract", adminRoute(async () => {
+      requireCollecting();
+      return extractOutboundCandidates();
+    }));
     app.post("/api/admin/source-eval/candidates/search", adminRoute(async (req, _reply, admin) => {
+      requireCollecting();
       const b = body<{ query?: string; provider?: string; domain?: string; country?: string }>(req);
       if (!b.query) throw Object.assign(new Error("query is required"), { statusCode: 400 });
       return searchProviderCandidates({ query: b.query, provider: b.provider, domain: b.domain, country: b.country }, admin.name);
@@ -318,9 +416,10 @@ export const sourceEvalServer: ServerModule = {
 
     app.post("/api/admin/source-eval/settings", adminRoute(async (req, _reply, admin) => {
       const b = body<Record<string, unknown>>(req);
+      if (!b || typeof b !== "object" || Array.isArray(b)) throw Object.assign(new Error("settings payload must be an object"), { statusCode: 400 });
+      validateSettingsPayload(b);
       const updated: string[] = [];
       for (const [key, value] of Object.entries(b)) {
-        if (!SETTING_KEYS.has(key)) throw Object.assign(new Error(`unknown setting ${key}`), { statusCode: 400 });
         if (key === "weight_paused") await setWeightPaused(!!value, admin.name);
         else await setSetting(key as keyof typeof DEFAULT_SETTINGS, value as never);
         if (key === "hidden_categories") {

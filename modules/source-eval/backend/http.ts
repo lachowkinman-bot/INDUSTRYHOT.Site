@@ -19,7 +19,7 @@ export function adminRoute(fn: ModuleAdminHandler) {
       if (status && status >= 400 && status < 500) {
         return reply.code(status).send({ detail: String((error as Error).message).slice(0, 300) });
       }
-      if ((error as { name?: string }).name === "ZodError" || (error as { name?: string }).name === "ZodError") {
+      if ((error as { name?: string }).name === "ZodError") {
         return reply.code(400).send({ detail: String((error as Error).message).slice(0, 300) });
       }
       if ((error as { code?: string }).code === "conflict") {
@@ -31,6 +31,15 @@ export function adminRoute(fn: ModuleAdminHandler) {
   };
 }
 
-export const q = (req: FastifyRequest) => (req.query ?? {}) as Record<string, string | undefined>;
+export const q = (req: FastifyRequest) => {
+  const raw = (req.query ?? {}) as Record<string, unknown>;
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Array.isArray(value)) out[key] = value.length ? String(value[0]) : undefined;
+    else if (value === undefined || value === null) out[key] = undefined;
+    else out[key] = String(value);
+  }
+  return out;
+};
 export const body = <T = Record<string, unknown>>(req: FastifyRequest) => (req.body ?? {}) as T;
 export const param = (req: FastifyRequest, name: string) => (req.params as Record<string, string>)[name]!;

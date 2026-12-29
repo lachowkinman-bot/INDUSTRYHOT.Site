@@ -5,7 +5,7 @@ import { queueProcessing } from "@aihot/backend/jobs/content";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings } from "./settings.ts";
-import { getGuardState, transitionState, type GuardState } from "./guard.ts";
+import { applyProbeOutcome, transitionState, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
 
 export interface SliceKey {
@@ -60,68 +60,89 @@ export interface PhaseAResult {
   notes: string;
 }
 
-export async function runPhaseA(opts: { actor?: string } = {}): Promise<PhaseAResult> {
+export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } = {}): Promise<PhaseAResult> {
   const settings = await getSettings();
-  const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_a', 'running', '{}'::jsonb) RETURNING id`;
-  const runId = run!.id;
-  const allSources = await sql<{ id: string; domain: string | null }[]>`
-    SELECT s.id, e.domain FROM sources s LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id WHERE s.enabled = true ORDER BY s.id`;
-  const sources = allSources.filter((row) => !row.domain || settings.domain_auto_run[row.domain] !== false);
-  const counts: Record<GuardState, number> = { normal: 0, degraded: 0, quarantined: 0, pending_review: 0 };
-  const progress: { total: number; done: number; counts: Record<GuardState, number> } = { total: sources.length, done: 0, counts };
-  const updateProgress = async () => {
-    await sql`UPDATE source_eval_runs SET progress = ${sql.json(progress as never)} WHERE id = ${runId}`;
-  };
-  await mapLimit(sources, settings.phase_a_concurrency, async (source) => {
-    const row = await loadSourceRow(source.id);
-    if (!row) return;
-    const audit = await auditReviewFor(source.id);
-    const before = await getGuardState(source.id);
-    const confirmations = Math.max(1, settings.structural_confirmations);
-    let state: GuardState;
-    let reason: string;
-    let nextStructural = before.structural_streak;
-    let metrics: ProbeMetrics = { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 };
-    let probeError: string | null = null;
-    if (audit.review) {
-      state = "pending_review";
-      reason = "audit_review";
+  const emptyCounts = (): Record<GuardState, number> => ({ normal: 0, degraded: 0, quarantined: 0, pending_review: 0 });
+  const staleBefore = new Date(Date.now() - 15 * 60_000).toISOString();
+  const lock = await sql<{ key: string }[]>`
+    INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('phase_a_lock', ${sql.json({ at: new Date().toISOString() } as never)}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+    WHERE coalesce((source_eval_settings.value->>'at')::timestamptz, now() - interval '1 day') < ${staleBefore}::timestamptz
+    RETURNING key`;
+  if (!lock.length) {
+    const [latest] = await sql<{ id: number }[]>`SELECT id FROM source_eval_runs WHERE kind = 'phase_a' ORDER BY id DESC LIMIT 1`;
+    return { runId: latest?.id ?? 0, counts: emptyCounts(), total: 0, notes: "Phase A 已在运行中" };
+  }
+  let runId = opts.resumeRunId ?? 0;
+  try {
+    const allSources = await sql<{ id: string; domain: string | null }[]>`
+      SELECT s.id, e.domain FROM sources s LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id WHERE s.enabled = true ORDER BY s.id`;
+    const sources = allSources.filter((row) => !row.domain || settings.domain_auto_run[row.domain] !== false);
+    const counts = emptyCounts();
+    const skipIds = new Set<string>();
+    if (opts.resumeRunId) {
+      runId = opts.resumeRunId;
+      await sql`UPDATE source_eval_runs SET status = 'running', reason = '', finished_at = NULL WHERE id = ${runId}`;
+      const prior = await sql<{ source_id: string; state: GuardState }[]>`SELECT source_id, state FROM source_eval_diagnoses WHERE run_id = ${runId}`;
+      for (const row of prior) {
+        skipIds.add(row.source_id);
+        if (row.state in counts) counts[row.state] += 1;
+      }
     } else {
-      const result = await probeWithTimeout(row, settings.phase_a_timeout_ms);
-      metrics = result.metrics;
-      probeError = result.error ?? null;
-      if (result.ok) { state = "normal"; reason = "ok"; nextStructural = 0; }
-      else if (result.network) { state = "pending_review"; reason = "network_unreachable"; }
-      else if (result.structural) {
-        nextStructural = before.structural_streak + 1;
-        state = nextStructural >= confirmations ? "quarantined" : "degraded";
-        reason = "structural_failure";
-      } else { state = "degraded"; reason = "transient_failure"; nextStructural = 0; }
+      const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_a', 'running', '{}'::jsonb) RETURNING id`;
+      runId = run!.id;
     }
-    const detail = {
-      phaseA: runId,
-      metrics,
-      ...(probeError ? { error: probeError } : {}),
-      ...(audit.note ? { auditNote: audit.note } : {}),
+    const todo = sources.filter((row) => !skipIds.has(row.id));
+    const progress: { total: number; done: number; counts: Record<GuardState, number> } = { total: sources.length, done: skipIds.size, counts };
+    const updateProgress = async () => {
+      await sql`UPDATE source_eval_runs SET progress = ${sql.json(progress as never)} WHERE id = ${runId}`;
     };
-    await sql`INSERT INTO source_eval_diagnoses (source_id, run_id, state, reason, metrics, checked_at)
-      VALUES (${source.id}, ${runId}, ${state}, ${reason}, ${sql.json(detail as never)}, now())
-      ON CONFLICT (source_id) DO UPDATE SET run_id = EXCLUDED.run_id, state = EXCLUDED.state,
-        reason = EXCLUDED.reason, metrics = EXCLUDED.metrics, checked_at = now()`;
-    const blocked = state === "pending_review" || state === "quarantined";
-    await transitionState(source.id, state, reason, opts.actor ?? "diagnosis", { metrics }, {
-      last_probe_at: new Date(),
-      next_probe_at: blocked ? new Date(Date.now() + 7 * 86400_000) : null,
-      structural_streak: nextStructural,
-      ...(state === "normal" ? { fail_streak: 0, recovery_streak: 0 } : {}),
+    const actor = opts.actor ?? "diagnosis";
+    await mapLimit(todo, settings.phase_a_concurrency, async (source) => {
+      const row = await loadSourceRow(source.id);
+      if (!row) return;
+      const audit = await auditReviewFor(source.id);
+      let state: GuardState;
+      let reason: string;
+      let metrics: ProbeMetrics = { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 };
+      let probeError: string | null = null;
+      if (audit.review) {
+        const changed = await transitionState(source.id, "pending_review", "audit_review", actor, { metrics }, {
+          last_probe_at: new Date(), next_probe_at: new Date(Date.now() + 7 * 86400_000),
+        });
+        state = changed.state;
+        reason = changed.reason;
+      } else {
+        const result = await probeWithTimeout(row, settings.phase_a_timeout_ms);
+        metrics = result.metrics;
+        probeError = result.error ?? null;
+        const changed = await applyProbeOutcome(source.id, result, { actor, confirmations: settings.structural_confirmations });
+        state = changed.state;
+        reason = changed.reason;
+      }
+      const detail = {
+        phaseA: runId,
+        metrics,
+        ...(probeError ? { error: probeError } : {}),
+        ...(audit.note ? { auditNote: audit.note } : {}),
+      };
+      await sql`INSERT INTO source_eval_diagnoses (source_id, run_id, state, reason, metrics, checked_at)
+        VALUES (${source.id}, ${runId}, ${state}, ${reason}, ${sql.json(detail as never)}, now())
+        ON CONFLICT (source_id) DO UPDATE SET run_id = EXCLUDED.run_id, state = EXCLUDED.state,
+          reason = EXCLUDED.reason, metrics = EXCLUDED.metrics, checked_at = now()`;
+      counts[state] += 1;
+      progress.done += 1;
+      if (progress.done % 10 === 0) await updateProgress();
     });
-    counts[state] += 1;
-    progress.done += 1;
-    if (progress.done % 10 === 0) await updateProgress();
-  });
-  await updateProgress();
-  await sql`UPDATE source_eval_runs SET status = 'completed', reason = '', progress = ${sql.json(progress as never)}, finished_at = now() WHERE id = ${runId}`;
-  return { runId, counts, total: sources.length, notes: "诊断结果只代表执行诊断时的本机网络" };
+    await updateProgress();
+    await sql`UPDATE source_eval_runs SET status = 'completed', reason = '', progress = ${sql.json(progress as never)}, finished_at = now() WHERE id = ${runId}`;
+    return { runId, counts, total: sources.length, notes: "诊断结果只代表执行诊断时的本机网络" };
+  } catch (error) {
+    if (runId) await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${runId}`.catch(() => {});
+    throw error;
+  } finally {
+    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+  }
 }
 
 export interface PhaseBResult {
@@ -134,27 +155,37 @@ export interface PhaseBResult {
   cap: number;
 }
 
-/** Whether the scoring model's live paid-call budget is already exhausted (safe to call before queueing). */
-export async function phaseBudgetExhausted(): Promise<boolean> {
+/** Conservative number of additional articles the scoring model budget can cover (5 paid calls each).
+ *  Returns null when the deployment has no known scoring budget row. */
+export async function phaseBudgetAllowance(): Promise<number | null> {
   try {
     const model = await modelFor("score");
     const service = MODELS[model]?.service;
-    if (!service) return false;
+    if (!service) return null;
     const [budget] = await sql<{ per_minute: number; per_hour: number; per_day: number }[]>`
       SELECT per_minute, per_hour, per_day FROM budgets WHERE service = ${service}`;
-    if (!budget) return false;
+    if (!budget) return null;
     const [used] = await sql<{ minute: number; hour: number; day: number }[]>`
       SELECT count(*) FILTER (WHERE started_at > now() - interval '1 minute')::int AS minute,
              count(*) FILTER (WHERE started_at > now() - interval '1 hour')::int AS hour,
              count(*)::int AS day
       FROM receipt_attempts WHERE service = ${service} AND origin = 'live' AND started_at > now() - interval '1 day'`;
-    return (budget.per_minute > 0 && used!.minute >= budget.per_minute)
-      || (budget.per_hour > 0 && used!.hour >= budget.per_hour)
-      || (budget.per_day > 0 && used!.day >= budget.per_day);
+    const remaining = Math.min(
+      budget.per_minute === 0 ? 0 : budget.per_minute - used!.minute,
+      budget.per_hour === 0 ? 0 : budget.per_hour - used!.hour,
+      budget.per_day === 0 ? 0 : budget.per_day - used!.day,
+    );
+    return Math.max(0, Math.floor(remaining / 5));
   } catch {
-    // Fail closed: when the budget cannot be verified, do not queue more paid work.
-    return true;
+    // Fail closed: when the budget cannot be verified, allow no new paid work.
+    return 0;
   }
+}
+
+/** Whether the scoring model's live paid-call budget is already exhausted (safe to call before queueing). */
+export async function phaseBudgetExhausted(): Promise<boolean> {
+  const allowance = await phaseBudgetAllowance();
+  return allowance !== null && allowance <= 0;
 }
 
 export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBResult> {
@@ -186,20 +217,23 @@ export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBRe
         SELECT a.id, row_number() OVER (PARTITION BY a.source_id ORDER BY coalesce(a.published_at, a.discovered_at) DESC, a.id DESC) AS rn
         FROM articles a
         WHERE a.source_id = ANY(${ids}::text[])
+          AND a.processing_state = 'new' AND a.processing_queued_at IS NULL
           AND coalesce(a.published_at, a.discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days})
       )
       SELECT id FROM ranked WHERE rn <= ${settings.phase_b_per_source} ORDER BY id`;
     totalCandidates = all.length;
     const selected = all.slice(0, settings.phase_b_max_items);
     selectedCount = selected.length;
-    for (const row of selected) {
-      if (await phaseBudgetExhausted()) { pausedReason = "budget_exhausted"; break; }
+    const allowance = await phaseBudgetAllowance();
+    const byBudget = allowance === null ? selected : selected.slice(0, allowance);
+    if (allowance !== null && byBudget.length < selected.length) pausedReason = "budget_exhausted";
+    for (const row of byBudget) {
       await queueProcessing(row.id);
       queued += 1;
     }
     if (!pausedReason && totalCandidates > settings.phase_b_max_items) pausedReason = "item_cap";
   }
-  const status = totalCandidates === 0 ? "waiting" : pausedReason ? "paused" : "completed";
+  const status: PhaseBResult["status"] = totalCandidates === 0 ? "waiting" : pausedReason ? "paused" : "completed";
   const finalReason = totalCandidates === 0 ? "no_articles_yet" : pausedReason;
   const progress = {
     eligible: ids.length, candidates: totalCandidates, selected: selectedCount, queued,
@@ -214,27 +248,43 @@ export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBRe
 export async function runFirstRun(): Promise<{ action: "none" | "phase_a" | "phase_b"; result?: unknown }> {
   const settings = await getSettings();
   if (!settings.auto_run_enabled) return { action: "none" };
-  const [phaseA] = await sql<{ id: number; status: string; started_at: Date }[]>`
-    SELECT id, status, started_at FROM source_eval_runs WHERE kind = 'phase_a' ORDER BY id DESC LIMIT 1`;
+  const [phaseA] = await sql<{ id: number; status: string; reason: string; started_at: Date }[]>`
+    SELECT id, status, reason, started_at FROM source_eval_runs WHERE kind = 'phase_a' ORDER BY id DESC LIMIT 1`;
   if (!phaseA) {
     const result = await runPhaseA({ actor: "first-run" });
     return { action: "phase_a", result };
   }
   if (phaseA.status === "running") {
-    // A crashed process leaves its run 'running'; treat it as interrupted after 15 minutes and retry.
+    // A crashed process leaves its run 'running'; resume the same run after 15 minutes, skipping persisted diagnoses.
     if (Date.now() - new Date(phaseA.started_at).getTime() < 15 * 60_000) return { action: "none" };
-    await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${phaseA.id}`;
-    const result = await runPhaseA({ actor: "first-run" });
+    const result = await runPhaseA({ actor: "first-run", resumeRunId: phaseA.id });
     return { action: "phase_a", result };
   }
-  const [phaseB] = await sql<{ id: number; status: string; reason: string }[]>`
-    SELECT id, status, reason FROM source_eval_runs WHERE kind = 'phase_b' ORDER BY id DESC LIMIT 1`;
+  if (phaseA.status === "failed" && phaseA.reason === "interrupted") {
+    const result = await runPhaseA({ actor: "first-run", resumeRunId: phaseA.id });
+    return { action: "phase_a", result };
+  }
+  if (phaseA.status !== "completed") return { action: "none" };
+  const [phaseB] = await sql<{ id: number; status: string; reason: string; progress: Record<string, unknown>; started_at: Date }[]>`
+    SELECT id, status, reason, progress, started_at FROM source_eval_runs WHERE kind = 'phase_b' ORDER BY id DESC LIMIT 1`;
   if (!phaseB) {
     const result = await runPhaseB({ actor: "first-run" });
     return { action: "phase_b", result };
   }
-  if (phaseB.status === "waiting") {
-    const [pending] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM articles WHERE coalesce(published_at, discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days})`;
+  if (phaseB.status === "running" && Date.now() - new Date(phaseB.started_at).getTime() > 15 * 60_000) {
+    await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${phaseB.id}`;
+    const result = await runPhaseB({ actor: "first-run" });
+    return { action: "phase_b", result };
+  }
+  const waitingOrUnblocked =
+    phaseB.status === "waiting"
+    || (phaseB.status === "paused" && (
+      (phaseB.reason === "item_cap" && settings.phase_b_max_items > Number(phaseB.progress.cap ?? settings.phase_b_max_items))
+      || (phaseB.reason === "budget_exhausted" && ((await phaseBudgetAllowance()) ?? 0) > 0)
+      || ((phaseB.reason === "model_calls_paused" || phaseB.reason === "model_calls_disabled") && !settings.model_calls_paused && config.modelCallsEnabled)
+    ));
+  if (waitingOrUnblocked) {
+    const [pending] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM articles WHERE coalesce(published_at, discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days}) AND processing_state = 'new' AND processing_queued_at IS NULL`;
     if (!pending?.n) return { action: "none" };
     await sql`UPDATE source_eval_runs SET status = 'superseded', finished_at = now() WHERE id = ${phaseB.id}`;
     const result = await runPhaseB({ actor: "first-run" });
@@ -380,10 +430,9 @@ export async function feedbackStats(): Promise<SliceStats[]> {
       count(*) FILTER (WHERE f.verdict = 'useful')::int AS useful,
       count(*) FILTER (WHERE f.verdict = 'useless')::int AS useless,
       count(*) FILTER (WHERE f.verdict = 'inaccurate')::int AS inaccurate,
-      count(*) FILTER (WHERE EXISTS (
-        SELECT 1 FROM source_eval_exposures x WHERE x.article_id = f.article_id
-      ))::int AS sample_count
+      count(*)::int AS sample_count
     FROM source_eval_feedback f
+    WHERE EXISTS (SELECT 1 FROM source_eval_exposures x WHERE x.article_id = f.article_id)
     GROUP BY f.source_id, f.domain, f.country, f.dimension`;
   const map = new Map<string, SliceStats>();
   for (const row of exposures) {

@@ -113,6 +113,9 @@ export default function SourceEvalAdmin() {
           <input name="q" defaultValue={searchParams.get("q") ?? ""} placeholder="名称/ID" className="rounded border px-2 py-1" />
           <input name="domain" defaultValue={searchParams.get("domain") ?? ""} placeholder="领域 key" className="w-24 rounded border px-2 py-1" />
           <input name="country" defaultValue={searchParams.get("country") ?? ""} placeholder="国家/地区" className="w-24 rounded border px-2 py-1" />
+          <input name="dimension" defaultValue={searchParams.get("dimension") ?? ""} placeholder="维度" className="w-20 rounded border px-2 py-1" />
+          <input name="kind" defaultValue={searchParams.get("kind") ?? ""} placeholder="类型" className="w-20 rounded border px-2 py-1" />
+          <input name="tier" defaultValue={searchParams.get("tier") ?? ""} placeholder="分级" className="w-20 rounded border px-2 py-1" />
           <select name="state" defaultValue={searchParams.get("state") ?? ""} className="rounded border px-2 py-1">
             <option value="">全部状态</option>
             {["normal", "degraded", "quarantined", "pending_review"].map((state) => <option key={state} value={state}>{state}</option>)}
@@ -261,7 +264,7 @@ export default function SourceEvalAdmin() {
             }}
           >提交 URL</button>
           <button className="rounded border px-3 py-1" onClick={() => run("POST", "/api/admin/source-eval/candidates/extract", undefined, { success: "外链提取完成" })}>扫描文章外链</button>
-          <button className="rounded border px-3 py-1" onClick={() => run("POST", "/api/admin/source-eval/candidates/llm", undefined, { success: "LLM 提名完成" })}>LLM 提名</button>
+          <span className="text-[12px] text-ink-3">LLM 提名由后台定时任务执行（需 COLLECT_ENABLED 与 MODEL_CALLS_ENABLED 开启）</span>
           <span className="text-[12px] text-ink-3">搜索 API 插槽：{data.candidates.providers.length ? data.candidates.providers.join("、") : "未配置"}</span>
         </div>
         <div className="mt-2 text-[12px]">

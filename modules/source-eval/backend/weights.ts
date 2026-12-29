@@ -75,8 +75,8 @@ export async function computeWeights(now = Date.now()): Promise<{
   rows: WeightRow[];
 }> {
   const settings = await getSettings();
-  const minSample = settings.weight_min_sample;
-  const halfLifeDays = Math.max(1, settings.weight_half_life_days);
+  const minSample = Math.max(1, Number(settings.weight_min_sample) || 1);
+  const halfLifeDays = Math.max(1, Number(settings.weight_half_life_days) || 90);
   const [exposures, feedback] = await Promise.all([
     sql<ExposureRow[]>`SELECT article_id, source_id, domain, country, dimension, recorded_at FROM source_eval_exposures`,
     sql<FeedbackRow[]>`SELECT article_id, verdict, source_id, domain, country, dimension, updated_at FROM source_eval_feedback`,
@@ -144,7 +144,7 @@ export async function computeWeights(now = Date.now()): Promise<{
     const hitRate = agg.expWeighted > 0 ? agg.pos / agg.expWeighted : 0;
     const falseRate = agg.expWeighted > 0 ? agg.neg / agg.expWeighted : 0;
     const [confidenceLow, confidenceHigh] = ci(hitRate, agg.exposures);
-    const active = !settings.weight_paused && agg.sampleCount >= minSample;
+    const active = !settings.weight_paused && agg.sampleCount >= minSample && agg.sampleCount > 0;
     let factor = 1;
     if (active) {
       // Prior-shrunk hit rate, bounded downweight only; a source beating its slice prior is never boosted.

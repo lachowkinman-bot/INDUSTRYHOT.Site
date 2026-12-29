@@ -294,6 +294,8 @@ export interface ServerModule {
   onSourceEdited?: (change: { sourceId: string; before: Record<string, unknown>; after: Record<string, unknown>; actor: string }, db: Db) => Promise<void>;
   /** A non-null reason pauses paid model calls from the admin switches. */
   modelCallsBlocked?: () => Promise<string | null>;
+  /** Runs before paid analysis starts: a skip avoids all model calls for a quarantined/deprecated source. */
+  analysisPrecheck?: (input: { articleId: string; sourceId: string }) => Promise<{ skip?: boolean; reason?: string } | null>;
 }
 
 export function defineServerModule(module: ServerModule): ServerModule {
@@ -364,6 +366,15 @@ export async function moduleModelCallsBlocked(): Promise<string | null> {
   for (const m of installed) if (m.modelCallsBlocked) {
     const reason = await m.modelCallsBlocked();
     if (reason) return reason;
+  }
+  return null;
+}
+
+/** First installed module's pre-analysis verdict (skip a quarantined/deprecated source before paid calls). */
+export async function moduleAnalysisPrecheck(input: { articleId: string; sourceId: string }): Promise<{ skip?: boolean; reason?: string } | null> {
+  for (const m of installed) if (m.analysisPrecheck) {
+    const verdict = await m.analysisPrecheck(input);
+    if (verdict?.skip) return verdict;
   }
   return null;
 }

@@ -13,7 +13,7 @@ import { z } from "zod";
 import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { SELECTION } from "@aihot/industry/selection";
-import { moduleSelectionModifier } from "../modules.ts";
+import { moduleAnalysisPrecheck, moduleSelectionModifier } from "../modules.ts";
 import { passesAdmissionGate } from "./gate.ts";
 import { ITEM_COPY } from "@aihot/site";
 import { sql } from "../db.ts";
@@ -542,6 +542,12 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
   if (!input) return null;
   // Its page first; extraction queues the analysis again (normally the queue already routed it there).
   if (waitsForPage(input)) return { analysisId: null, stale: false, needsBody: true, output: null, receiptIds: [], reused: true };
+  const precheck = await moduleAnalysisPrecheck({ articleId, sourceId: input.sourceId ?? "" });
+  if (precheck?.skip) {
+    await sql`UPDATE articles SET processing_state = 'skipped', processing_error = ${(precheck.reason ?? "excluded by source guard").slice(0, 300)}, processing_queued_at = NULL
+      WHERE id = ${articleId} AND revision = ${input.revision}`;
+    return null;
+  }
   const run = await runAnalysis(input, opts);
   const out = normalizeAnalysis(run);
   const rawSum = out.scores && out.scores.length === SCORE_CALLS ? out.scores.reduce((total, value) => total + value, 0) : null;

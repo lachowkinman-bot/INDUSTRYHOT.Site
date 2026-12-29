@@ -6,6 +6,8 @@ import { REPO_ROOT } from "@aihot/backend/config";
 import { sql, type Db } from "@aihot/backend/db";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
+import { enqueue, QUEUES } from "@aihot/backend/jobs/queue";
+import { republishKey } from "@aihot/backend/jobs/publication";
 import { transitionState } from "./guard.ts";
 
 export interface PackSource {
@@ -139,19 +141,25 @@ async function insertSourceFromPack(db: Db, source: PackSource, version: string)
 async function updateSourceFields(db: Db, sourceId: string, fields: Field[], source: PackSource) {
   if (!fields.length) return;
   const values = Object.fromEntries(fields.map((field) => [field, (source as unknown as Record<string, unknown>)[field] ?? null]));
-  await db`UPDATE sources SET ${db(values as never, ...fields)}, updated_at = now() WHERE id = ${sourceId}`;
+  if (fields.includes("tier")) values.first_party = (source.tier ?? "T2") === "T1";
+  const columns = fields.includes("tier") ? [...fields, "first_party"] : fields;
+  await db`UPDATE sources SET ${db(values as never, ...columns)}, updated_at = now() WHERE id = ${sourceId}`;
 }
+
+const PUBLICATION_PACK_FIELDS = new Set<string>(["kind", "participation_mode", "site_fulltext", "syndicate_fulltext", "tier", "name", "owner_entity_id"]);
 
 /** Apply one set of packs transactionally, preserving field-level local overrides. */
 export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promise<{ packs: number; updated: number; pending: number; deprecated: number; conflicts: number }> {
   let updated = 0, pending = 0, deprecated = 0, conflicts = 0;
+  const [globalCount] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_packs`;
+  const globalFirstInstall = (globalCount?.n ?? 0) === 0;
   for (const pack of packs) {
     await sql.begin(async (tx) => {
       const [existingPack] = await tx<{ version: string }[]>`SELECT version FROM source_eval_packs WHERE domain = ${pack.domain} AND country = ${pack.country} FOR UPDATE`;
       const oldEntries = await tx<PackEntryRow[]>`SELECT source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at
         FROM source_eval_pack_entries WHERE pack_domain = ${pack.domain} AND pack_country = ${pack.country}`;
       const oldById = new Map(oldEntries.map((entry) => [entry.source_id, entry]));
-      const baseline = !existingPack;
+      const baseline = globalFirstInstall && !existingPack;
       const incomingIds = new Set(pack.sources.map((source) => source.id));
       for (const source of pack.sources) {
         try { assertSupportedConfig(source.kind as never, source.config ?? {}); }
@@ -159,7 +167,22 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
         const meta = metadata(source);
         const old = oldById.get(source.id);
         if (baseline) {
-          await insertSourceFromPack(tx, source, pack.version);
+          const inserted = await insertSourceFromPack(tx, source, pack.version);
+          if (!inserted) {
+            // Existing deployment adopting its first pack: keep local values as field-level overrides.
+            const [existing] = await tx<Record<string, unknown>[]>`SELECT name, kind, config, tier, owner_entity_id, participation_mode, interval_minutes, tags, site_fulltext, syndicate_fulltext
+              FROM sources WHERE id = ${source.id}`;
+            if (existing) {
+              for (const field of PACK_FIELDS) {
+                const localValue = existing[field] ?? null;
+                const packValue = (source as unknown as Record<string, unknown>)[field] ?? null;
+                if (JSON.stringify(localValue) === JSON.stringify(packValue)) continue;
+                await tx`INSERT INTO source_eval_overrides (source_id, field, value, base_version, updated_at)
+                  VALUES (${source.id}, ${field}, ${tx.json(localValue as never)}, ${pack.version}, now())
+                  ON CONFLICT (source_id, field) DO UPDATE SET value = EXCLUDED.value, base_version = EXCLUDED.base_version, updated_at = now()`;
+              }
+            }
+          }
           await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
             VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())
             ON CONFLICT (source_id) DO UPDATE SET pack_domain = EXCLUDED.pack_domain, pack_country = EXCLUDED.pack_country,
@@ -196,6 +219,11 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
         if (changedFields.length) {
           await updateSourceFields(tx, source.id, changedFields, source);
           updated += 1;
+          if (changedFields.some((field) => PUBLICATION_PACK_FIELDS.has(field))) {
+            await tx`INSERT INTO settings (key, value, updated_by) VALUES (${republishKey(source.id)}, ${tx.json({ status: "queued", queuedAt: new Date().toISOString() } as never)}, ${actor})
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
+            await enqueue(QUEUES.republishSource, { sourceId: source.id }, { singletonKey: source.id }, tx);
+          }
         }
         const mergedConflicts = { ...(old.conflicts ?? {}), ...nextConflicts };
         await tx`UPDATE source_eval_pack_entries SET domain = ${meta.domain}, country = ${meta.country}, dimension = ${meta.dimension},

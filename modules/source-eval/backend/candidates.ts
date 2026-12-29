@@ -7,6 +7,7 @@ import { chatJson } from "@aihot/backend/providers/llm";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { audit } from "@aihot/backend/audit";
 import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
+import { normalizeUrl } from "@aihot/backend/lib/url";
 import type { SourceRow } from "@aihot/backend/sources/types";
 import { getSettings } from "./settings.ts";
 import { probeWithTimeout, type ProbeResult } from "./probe.ts";
@@ -55,11 +56,15 @@ function fakeRow(kind: string, url: string, evidence?: Record<string, unknown>):
   };
 }
 
+function normalizedIdentity(value: string): string {
+  return normalizeUrl(value) ?? value.trim().replace(/\/+$/, "");
+}
+
 function existingSourceUrls(rows: Array<{ config: Record<string, unknown> }>): Set<string> {
   const out = new Set<string>();
   for (const row of rows) {
     const candidate = row.config.feedUrl ?? row.config.url;
-    if (typeof candidate === "string") out.add(candidate.replace(/\/+$/, ""));
+    if (typeof candidate === "string") out.add(normalizedIdentity(candidate));
   }
   return out;
 }
@@ -75,12 +80,15 @@ export async function listCandidates(status?: string) {
 export async function submitCandidateUrl(input: unknown, actor = "admin"): Promise<CandidateRow> {
   const parsed = CandidateInput.parse(input);
   const url = parsed.url.replace(/#.*$/, "");
+  const identity = normalizedIdentity(url);
   const existingUrls = existingSourceUrls(await sql<{ config: Record<string, unknown> }[]>`SELECT config FROM sources`);
-  if (existingUrls.has(url.replace(/\/+$/, ""))) {
+  if (existingUrls.has(identity)) {
     throw Object.assign(new Error("候选与已有信源重复"), { statusCode: 400 });
   }
-  const [existingCandidate] = await sql<{ id: number }[]>`SELECT id FROM source_eval_candidates WHERE url = ${url}`;
-  if (existingCandidate) throw Object.assign(new Error("候选已存在"), { statusCode: 400 });
+  const existingCandidates = await sql<{ id: number; url: string }[]>`SELECT id, url FROM source_eval_candidates`;
+  if (existingCandidates.some((row) => normalizedIdentity(row.url) === identity)) {
+    throw Object.assign(new Error("候选已存在"), { statusCode: 400 });
+  }
   let kind = parsed.kind;
   let probe: ProbeResult;
   let evidence: Record<string, unknown> = { ...(parsed.evidence ?? {}), config: candidateConfig(kind, url, parsed.evidence) };
@@ -187,9 +195,15 @@ export async function extractOutboundCandidates(limit = 10): Promise<{ found: nu
   for (const [host, info] of [...counts.entries()].filter(([, info]) => info.count >= 2).slice(0, limit)) {
     if (existingHosts.has(host)) continue;
     try {
+      const [slice] = await sql<{ domain: string; country: string; dimension: string }[]>`
+        SELECT e.domain, e.country, e.dimension FROM articles a JOIN source_eval_pack_entries e ON e.source_id = a.source_id
+        WHERE a.id = ANY(${info.articles}::text[]) AND e.domain <> '' ORDER BY a.id LIMIT 1`;
       const candidate = await submitCandidateUrl({
         url: `https://${host}/`, kind: "web_list", channel: "outbound", title: host,
-        evidence: { domain: host, articles: info.articles, citations: info.count },
+        evidence: {
+          domain: slice?.domain ?? "", country: slice?.country ?? "", dimension: slice?.dimension ?? "",
+          articles: info.articles, citations: info.count,
+        },
       }, "outbound-scan");
       if (candidate.status === "candidate") created += 1;
     } catch { /* duplicates or failed probes are not candidate cards */ }
