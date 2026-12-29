@@ -83,6 +83,8 @@ docker compose run --rm setup && docker compose up -d
 
 新增模块 `modules/source-eval/`，含自己的迁移 `0090`–`0104`（只新增 `source_eval_*` 表与列，不修改既有表；每个迁移一条在线语句，含一个并发索引），随 `setup` 的 `scripts/seed.ts` 在既有种子插入后同步版本化的按领域/国家信源包；旧部署首次升级会把现有信源登记为基线信源包并保留本地修改，不需手工迁移。新增定时任务 `source-eval.first-run`、`source-eval.reprobe`、`source-eval.exposures`、`source-eval.outbound`、`source-eval.llm-nominate`：其中会抓取外部信源的 `first-run`/`reprobe`/`outbound` 仅在 `COLLECT_ENABLED=true` 时注册，`llm-nominate` 还需 `MODEL_CALLS_ENABLED=true`；后台仍可在开关关闭时手动执行。新增设置存在模块自己的 `source_eval_settings` 表；公开站隐藏领域由核心 `settings` 的 `public_hidden_categories` 控制，不新增环境变量。需要独立 PostgreSQL 的角色保持不变。
 
+#### 日报缺期告警按日期跟踪
+
 日报缺期告警按北京时间的具体日期跟踪，跨午夜不会自动恢复；只有对应日报存在才发恢复通知。新缺期检查最近 7 个日历日（含今天），不早于最早的日报或 reports.compose 运行记录；没有历史记录时只检查今天。已告警的日期在这 7 天里一直跟踪，关闭采集/模型或 worker 启动宽限期也不会把缺期当成恢复；超出 7 天仍没有日报的，发一条“没能补出、停止提醒”后不再提醒。旧的 report.daily 状态自动按首次告警时间迁移，保留提醒间隔。出刊后两小时告警、每小时提醒及飞书开关保持不变；无需数据库迁移。自定义 responder 若按旧 `report.daily` 精确匹配，需改为识别 `report.daily:YYYY-MM-DD` 日期键。
 
 #### 读者文字的改用词（2026 年 10 月 9 日）

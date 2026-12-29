@@ -8,7 +8,7 @@ import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
 import { enqueue, QUEUES } from "@aihot/backend/jobs/queue";
 import { republishKey } from "@aihot/backend/jobs/publication";
-import { transitionState } from "./guard.ts";
+import { lockedTransition } from "./guard.ts";
 
 export interface PackSource {
   id: string;
@@ -105,6 +105,28 @@ function sortJson<T>(value: T): T {
   return value;
 }
 
+/** Canonical JSON for comparing jsonb values whose key order PostgreSQL canonicalizes. */
+function stableStringify(value: unknown): string {
+  return JSON.stringify(sortJson(value));
+}
+
+async function snapshotLocalOverrides(tx: Db, source: PackSource, packVersion: string, existing: Record<string, unknown>): Promise<void> {
+  for (const field of PACK_FIELDS) {
+    const localValue = existing[field] ?? null;
+    const packValue = (source as unknown as Record<string, unknown>)[field] ?? null;
+    if (stableStringify(localValue) === stableStringify(packValue)) continue;
+    await tx`INSERT INTO source_eval_overrides (source_id, field, value, base_version, updated_at)
+      VALUES (${source.id}, ${field}, ${tx.json(localValue as never)}, ${packVersion}, now())
+      ON CONFLICT (source_id, field) DO UPDATE SET value = EXCLUDED.value, base_version = EXCLUDED.base_version, updated_at = now()`;
+  }
+}
+
+async function queueRepublish(tx: Db, sourceId: string, actor: string): Promise<void> {
+  await tx`INSERT INTO settings (key, value, updated_by) VALUES (${republishKey(sourceId)}, ${tx.json({ status: "queued", queuedAt: new Date().toISOString() } as never)}, ${actor})
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
+  await enqueue(QUEUES.republishSource, { sourceId }, { singletonKey: sourceId }, tx);
+}
+
 function packSourceRow(source: PackSource, version: string) {
   const meta = metadata(source);
   return {
@@ -151,8 +173,10 @@ const PUBLICATION_PACK_FIELDS = new Set<string>(["kind", "participation_mode", "
 /** Apply one set of packs transactionally, preserving field-level local overrides. */
 export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promise<{ packs: number; updated: number; pending: number; deprecated: number; conflicts: number }> {
   let updated = 0, pending = 0, deprecated = 0, conflicts = 0;
-  const [globalCount] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_packs`;
-  const globalFirstInstall = (globalCount?.n ?? 0) === 0;
+  const [marker] = await sql<{ key: string }[]>`SELECT key FROM source_eval_settings WHERE key = 'packs_initialized'`;
+  const globalFirstInstall = !marker;
+  const incomingKeys = new Set(packs.map((pack) => `${pack.domain}\u0000${pack.country}`));
+  const globalIncomingIds = new Set(packs.flatMap((pack) => pack.sources.map((source) => source.id)));
   for (const pack of packs) {
     await sql.begin(async (tx) => {
       const [existingPack] = await tx<{ version: string }[]>`SELECT version FROM source_eval_packs WHERE domain = ${pack.domain} AND country = ${pack.country} FOR UPDATE`;
@@ -160,7 +184,6 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
         FROM source_eval_pack_entries WHERE pack_domain = ${pack.domain} AND pack_country = ${pack.country}`;
       const oldById = new Map(oldEntries.map((entry) => [entry.source_id, entry]));
       const baseline = globalFirstInstall && !existingPack;
-      const incomingIds = new Set(pack.sources.map((source) => source.id));
       for (const source of pack.sources) {
         try { assertSupportedConfig(source.kind as never, source.config ?? {}); }
         catch (error) { throw new Error(`invalid pack source ${source.id}: ${(error as Error).message}`); }
@@ -172,16 +195,7 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
             // Existing deployment adopting its first pack: keep local values as field-level overrides.
             const [existing] = await tx<Record<string, unknown>[]>`SELECT name, kind, config, tier, owner_entity_id, participation_mode, interval_minutes, tags, site_fulltext, syndicate_fulltext
               FROM sources WHERE id = ${source.id}`;
-            if (existing) {
-              for (const field of PACK_FIELDS) {
-                const localValue = existing[field] ?? null;
-                const packValue = (source as unknown as Record<string, unknown>)[field] ?? null;
-                if (JSON.stringify(localValue) === JSON.stringify(packValue)) continue;
-                await tx`INSERT INTO source_eval_overrides (source_id, field, value, base_version, updated_at)
-                  VALUES (${source.id}, ${field}, ${tx.json(localValue as never)}, ${pack.version}, now())
-                  ON CONFLICT (source_id, field) DO UPDATE SET value = EXCLUDED.value, base_version = EXCLUDED.base_version, updated_at = now()`;
-              }
-            }
+            if (existing) await snapshotLocalOverrides(tx, source, pack.version, existing);
           }
           await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
             VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())
@@ -193,8 +207,14 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
         if (!old) {
           const [existingSource] = await tx<{ id: string }[]>`SELECT id FROM sources WHERE id = ${source.id}`;
           if (existingSource) {
+            const [existing] = await tx<Record<string, unknown>[]>`SELECT name, kind, config, tier, owner_entity_id, participation_mode, interval_minutes, tags, site_fulltext, syndicate_fulltext
+              FROM sources WHERE id = ${source.id}`;
+            if (existing) await snapshotLocalOverrides(tx, source, pack.version, existing);
             await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
-              VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())`;
+              VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())
+              ON CONFLICT (source_id) DO UPDATE SET pack_domain = EXCLUDED.pack_domain, pack_country = EXCLUDED.pack_country,
+                domain = EXCLUDED.domain, country = EXCLUDED.country, dimension = EXCLUDED.dimension,
+                pack_version = EXCLUDED.pack_version, source = EXCLUDED.source, updated_at = now()`;
           } else {
             pending += 1;
             await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
@@ -210,7 +230,9 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
         for (const field of PACK_FIELDS) {
           const beforeValue = (old.source as unknown as Record<string, unknown>)[field];
           const afterValue = (source as unknown as Record<string, unknown>)[field];
-          if (JSON.stringify(beforeValue) === JSON.stringify(afterValue)) continue;
+          const prev = stableStringify(beforeValue);
+          const next = stableStringify(afterValue);
+          if (prev === next) continue;
           if (overrideMap.has(field)) {
             nextConflicts[field] = { base: beforeValue, local: overrideMap.get(field), incoming: afterValue };
             conflicts += 1;
@@ -220,9 +242,7 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
           await updateSourceFields(tx, source.id, changedFields, source);
           updated += 1;
           if (changedFields.some((field) => PUBLICATION_PACK_FIELDS.has(field))) {
-            await tx`INSERT INTO settings (key, value, updated_by) VALUES (${republishKey(source.id)}, ${tx.json({ status: "queued", queuedAt: new Date().toISOString() } as never)}, ${actor})
-              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
-            await enqueue(QUEUES.republishSource, { sourceId: source.id }, { singletonKey: source.id }, tx);
+            await queueRepublish(tx, source.id, actor);
           }
         }
         const mergedConflicts = { ...(old.conflicts ?? {}), ...nextConflicts };
@@ -231,15 +251,26 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
           updated_at = now() WHERE source_id = ${source.id}`;
       }
       for (const old of oldEntries) {
-        if (incomingIds.has(old.source_id) || old.status === "deprecated") continue;
+        if (globalIncomingIds.has(old.source_id) || old.status === "deprecated") continue;
         deprecated += 1;
         await tx`UPDATE source_eval_pack_entries SET status = 'deprecated', updated_at = now() WHERE source_id = ${old.source_id}`;
-        await transitionState(old.source_id, "quarantined", "deprecated", actor, { pack: `${pack.domain}/${pack.country}` }, { next_probe_at: null });
+        await lockedTransition(old.source_id, "quarantined", "deprecated", actor, { pack: `${pack.domain}/${pack.country}` }, { next_probe_at: null });
       }
       await tx`INSERT INTO source_eval_packs (domain, country, version, applied_at) VALUES (${pack.domain}, ${pack.country}, ${pack.version}, now())
         ON CONFLICT (domain, country) DO UPDATE SET version = EXCLUDED.version, applied_at = now()`;
     });
   }
+  // A whole pack group that disappears from the release is deprecated like individual removed sources.
+  const allEntries = await sql<{ source_id: string; pack_domain: string; pack_country: string }[]>`
+    SELECT source_id, pack_domain, pack_country FROM source_eval_pack_entries WHERE status <> 'deprecated'`;
+  for (const entry of allEntries) {
+    if (incomingKeys.has(`${entry.pack_domain}\u0000${entry.pack_country}`)) continue;
+    deprecated += 1;
+    await sql`UPDATE source_eval_pack_entries SET status = 'deprecated', updated_at = now() WHERE source_id = ${entry.source_id}`;
+    await lockedTransition(entry.source_id, "quarantined", "deprecated", actor, { pack: `${entry.pack_domain}/${entry.pack_country}` }, { next_probe_at: null });
+  }
+  await sql`INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('packs_initialized', ${sql.json(true as never)}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   return { packs: packs.length, updated, pending, deprecated, conflicts };
 }
 
@@ -269,8 +300,8 @@ export async function restoreOverride(sourceId: string, field: Field, actor: str
     await updateSourceFields(tx, sourceId, [field], entry.source);
     await tx`DELETE FROM source_eval_overrides WHERE source_id = ${sourceId} AND field = ${field}`;
     await tx`UPDATE source_eval_pack_entries SET conflicts = conflicts - ${field}, updated_at = now() WHERE source_id = ${sourceId}`;
+    if (PUBLICATION_PACK_FIELDS.has(field)) await queueRepublish(tx, sourceId, actor);
   });
-  void actor;
   return value;
 }
 
@@ -285,12 +316,12 @@ export async function resolveConflict(sourceId: string, field: string, choice: "
     if (choice === "pack") {
       await updateSourceFields(tx, sourceId, [field as Field], entry.source);
       await tx`DELETE FROM source_eval_overrides WHERE source_id = ${sourceId} AND field = ${field}`;
+      if (PUBLICATION_PACK_FIELDS.has(field)) await queueRepublish(tx, sourceId, actor);
     } else {
       await tx`UPDATE source_eval_overrides SET base_version = ${entry.pack_version}, updated_at = now() WHERE source_id = ${sourceId} AND field = ${field}`;
     }
     await tx`UPDATE source_eval_pack_entries SET conflicts = conflicts - ${field}, updated_at = now() WHERE source_id = ${sourceId}`;
   });
-  void actor;
   return { sourceId, field, choice };
 }
 
@@ -302,13 +333,16 @@ export async function enablePackSource(sourceId: string, actor: string) {
   await sql.begin(async (tx) => {
     const inserted = await insertSourceFromPack(tx, entry.source, entry.pack_version);
     if (!inserted) {
-      const fields = [...PACK_FIELDS];
-      const values = Object.fromEntries(fields.map((field) => [field, (entry.source as unknown as Record<string, unknown>)[field] ?? null]));
-      await tx`UPDATE sources SET ${tx(values as never, ...fields)}, enabled = true, updated_at = now() WHERE id = ${sourceId}`;
+      const overrides = await tx<{ field: string }[]>`SELECT field FROM source_eval_overrides WHERE source_id = ${sourceId}`;
+      const overridden = new Set(overrides.map((row) => row.field));
+      const fields = [...PACK_FIELDS].filter((field) => !overridden.has(field));
+      if (fields.length) await updateSourceFields(tx, sourceId, fields, entry.source);
+      await tx`UPDATE sources SET enabled = true, updated_at = now() WHERE id = ${sourceId}`;
+      if (fields.some((field) => PUBLICATION_PACK_FIELDS.has(field))) await queueRepublish(tx, sourceId, actor);
     }
     await tx`UPDATE source_eval_pack_entries SET status = 'active', updated_at = now() WHERE source_id = ${sourceId}`;
   });
-  await transitionState(sourceId, "normal", "pack_enabled", actor, {}, { next_probe_at: null, override_by: actor, recovery_streak: 0, fail_streak: 0, structural_streak: 0 });
+  await lockedTransition(sourceId, "normal", "pack_enabled", actor, {}, { next_probe_at: null, override_by: actor, recovery_streak: 0, fail_streak: 0, structural_streak: 0 });
   return { sourceId, status: "active" };
 }
 

@@ -105,6 +105,7 @@ test("pack upgrades preserve local overrides, show conflicts, queue new sources 
   await sql`DELETE FROM source_eval_pack_entries`;
   await sql`DELETE FROM source_eval_packs`;
   await sql`DELETE FROM source_eval_overrides`;
+  await sql`DELETE FROM source_eval_settings WHERE key = 'packs_initialized'`;
   const source = (id: string, name: string, url: string): SourcePack["sources"][number] => ({
     id, name, kind: "rss", config: { feedUrl: url }, tier: "T1", tags: ["酒店"], participation_mode: "editorial", interval_minutes: 120,
   });

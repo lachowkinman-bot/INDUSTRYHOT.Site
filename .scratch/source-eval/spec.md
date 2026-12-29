@@ -1,6 +1,6 @@
 # Spec：信源质量治理与本地部署可用性（`source-eval`）
 
-> 状态：已确认设计，待实现
+> 状态：已实现（2026-12-30）；验收记录见 `.scratch/source-eval/acceptance.md`
 > 范围：第一期（可靠与可评估）与第二期（反馈权重、候选发现、洞察报告）
 
 ## Problem Statement

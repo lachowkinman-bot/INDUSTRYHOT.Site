@@ -89,6 +89,18 @@ async function withSourceLock<T>(sourceId: string, fn: (tx: Db) => Promise<T>): 
   }) as Promise<T>;
 }
 
+/** Serialized state transition for callers outside guard.ts (Phase A audit verdict, pack deprecation/enable). */
+export async function lockedTransition(
+  sourceId: string,
+  to: GuardState,
+  reason: string,
+  actor: string,
+  detail: Record<string, unknown> = {},
+  patch: TransitionPatch = {},
+): Promise<GuardRow> {
+  return withSourceLock(sourceId, (tx) => transitionState(sourceId, to, reason, actor, detail, patch, tx));
+}
+
 async function recordFetchOutcomeTx(tx: Db, input: {
   sourceId: string;
   status: "ok" | "failed" | "skipped";
@@ -307,14 +319,17 @@ export async function reprobeSource(sourceId: string, actor = "system"): Promise
 
 /** Quarantined or pending-review sources due for a low-frequency probe. */
 export async function dueReprobes(): Promise<string[]> {
-  const rows = await sql<{ source_id: string }[]>`
-    SELECT st.source_id FROM source_eval_states st
+  const settings = await getSettings();
+  const rows = await sql<{ source_id: string; domain: string | null }[]>`
+    SELECT st.source_id, e.domain FROM source_eval_states st
+    LEFT JOIN source_eval_pack_entries e ON e.source_id = st.source_id
     WHERE st.state IN ('quarantined', 'pending_review')
       AND st.next_probe_at IS NOT NULL AND st.next_probe_at <= now()
-      AND NOT EXISTS (SELECT 1 FROM source_eval_pack_entries e WHERE e.source_id = st.source_id AND e.status = 'deprecated')
+      AND coalesce(e.status, 'local') <> 'deprecated'
     ORDER BY st.next_probe_at LIMIT 50`;
   const out: string[] = [];
   for (const row of rows) {
+    if (row.domain && settings.domain_auto_run[row.domain] === false) continue;
     await reprobeSource(row.source_id, "system");
     out.push(row.source_id);
   }

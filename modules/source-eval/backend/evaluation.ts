@@ -5,7 +5,7 @@ import { queueProcessing } from "@aihot/backend/jobs/content";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings } from "./settings.ts";
-import { applyProbeOutcome, transitionState, type GuardState } from "./guard.ts";
+import { applyProbeOutcome, lockedTransition, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
 
 export interface SliceKey {
@@ -63,7 +63,7 @@ export interface PhaseAResult {
 export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } = {}): Promise<PhaseAResult> {
   const settings = await getSettings();
   const emptyCounts = (): Record<GuardState, number> => ({ normal: 0, degraded: 0, quarantined: 0, pending_review: 0 });
-  const staleBefore = new Date(Date.now() - 15 * 60_000).toISOString();
+  const staleBefore = new Date(Date.now() - 30 * 60_000).toISOString();
   const lock = await sql<{ key: string }[]>`
     INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('phase_a_lock', ${sql.json({ at: new Date().toISOString() } as never)}, now())
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
@@ -107,7 +107,7 @@ export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } =
       let metrics: ProbeMetrics = { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 };
       let probeError: string | null = null;
       if (audit.review) {
-        const changed = await transitionState(source.id, "pending_review", "audit_review", actor, { metrics }, {
+        const changed = await lockedTransition(source.id, "pending_review", "audit_review", actor, { metrics }, {
           last_probe_at: new Date(), next_probe_at: new Date(Date.now() + 7 * 86400_000),
         });
         state = changed.state;
@@ -255,8 +255,8 @@ export async function runFirstRun(): Promise<{ action: "none" | "phase_a" | "pha
     return { action: "phase_a", result };
   }
   if (phaseA.status === "running") {
-    // A crashed process leaves its run 'running'; resume the same run after 15 minutes, skipping persisted diagnoses.
-    if (Date.now() - new Date(phaseA.started_at).getTime() < 15 * 60_000) return { action: "none" };
+    // A crashed process leaves its run 'running'; resume the same run after 30 minutes, skipping persisted diagnoses.
+    if (Date.now() - new Date(phaseA.started_at).getTime() < 30 * 60_000) return { action: "none" };
     const result = await runPhaseA({ actor: "first-run", resumeRunId: phaseA.id });
     return { action: "phase_a", result };
   }
