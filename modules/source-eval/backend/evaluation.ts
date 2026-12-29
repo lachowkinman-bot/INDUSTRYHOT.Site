@@ -5,7 +5,7 @@ import { queueProcessing } from "@aihot/backend/jobs/content";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings } from "./settings.ts";
-import { getGuardState, transitionState, reprobeSource, type GuardState } from "./guard.ts";
+import { transitionState, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
 
 export interface SliceKey {

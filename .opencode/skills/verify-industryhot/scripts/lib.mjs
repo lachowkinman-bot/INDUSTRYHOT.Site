@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
-import { spawnSync, spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 export const SKILL_DIR = path.resolve(import.meta.dirname, "..");
 export const REPO_ROOT = path.resolve(SKILL_DIR, "../../..");
@@ -58,20 +58,6 @@ export async function waitFor(url, ok, timeoutMs = 60_000) {
   }
   throw new Error(`timed out waiting for ${url}: ${last}`);
 }
-
-export function startProcess(name, script, env, logFile) {
-  const { openSync, closeSync } = requireFs();
-  const fd = openSync(logFile, "a");
-  const child = spawn(process.execPath, [script], { cwd: REPO_ROOT, env: { ...process.env, ...env }, stdio: ["ignore", fd, fd] });
-  child.unref();
-  closeSync(fd);
-  return { pid: child.pid, name };
-}
-
-function requireFs() {
-  return { openSync: asyncFs.openSync, closeSync: asyncFs.closeSync };
-}
-import * as asyncFs from "node:fs";
 
 export function listRuns() {
   if (!existsSync(EVIDENCE_ROOT)) return [];
