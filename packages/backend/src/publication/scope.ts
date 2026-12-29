@@ -19,19 +19,24 @@ export function releasedCondition(now: Date) {
   return sql`(NOT p.selected OR p.visible_after <= ${now})`;
 }
 
+/** Domain display scope set by the site's management modules (empty or missing hides nothing). */
+export function displayAllowedCondition() {
+  return sql`NOT (coalesce(p.category, '') = ANY (SELECT jsonb_array_elements_text(coalesce((SELECT value FROM settings WHERE key = 'public_hidden_domains'), '[]'::jsonb))))`;
+}
+
 /** Listed on public surfaces at `now`: public, pool eligible, and released by then. */
 export function listedCondition(now: Date) {
-  return sql`p.visibility = 'public' AND p.eligible AND ${releasedCondition(now)}`;
+  return sql`p.visibility = 'public' AND p.eligible AND ${releasedCondition(now)} AND ${displayAllowedCondition()}`;
 }
 
 /** Story reports include older editorial material outside the pool, but never withdrawn or not yet released content. */
 export function storyReportCondition(now: Date) {
-  return sql`p.visibility = 'public' AND s.participation_mode = 'editorial' AND ${releasedCondition(now)}`;
+  return sql`p.visibility = 'public' AND s.participation_mode = 'editorial' AND ${releasedCondition(now)} AND ${displayAllowedCondition()}`;
 }
 
 /** Selected set as the website shows it (home timeline, reading groups, topics): every selected report. */
 export function selectedCondition(now: Date) {
-  return sql`p.visibility = 'public' AND p.selected AND p.visible_after <= ${now}`;
+  return sql`p.visibility = 'public' AND p.selected AND p.visible_after <= ${now} AND ${displayAllowedCondition()}`;
 }
 
 /**
@@ -39,7 +44,7 @@ export function selectedCondition(now: Date) {
  * reports of each fact, plus any independently displayed selected articles (publish.ts settleSeats).
  */
 export function seatedCondition(now: Date) {
-  return sql`p.visibility = 'public' AND p.selected AND p.seat AND p.visible_after <= ${now}`;
+  return sql`p.visibility = 'public' AND p.selected AND p.seat AND p.visible_after <= ${now} AND ${displayAllowedCondition()}`;
 }
 
 /** The report was published from a composite (multi-topic) analysis: it only mentions facts. */

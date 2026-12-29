@@ -13,6 +13,7 @@ import { z } from "zod";
 import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { SELECTION } from "@aihot/industry/selection";
+import { moduleSelectionModifier } from "../modules.ts";
 import { ITEM_COPY } from "@aihot/site";
 import { sql } from "../db.ts";
 import { chatJson, ModelOutputError, type ContentPart } from "../providers/llm.ts";
@@ -542,6 +543,21 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
   if (waitsForPage(input)) return { analysisId: null, stale: false, needsBody: true, output: null, receiptIds: [], reused: true };
   const run = await runAnalysis(input, opts);
   const out = normalizeAnalysis(run);
+  const rawSum = out.scores && out.scores.length === SCORE_CALLS ? out.scores.reduce((total, value) => total + value, 0) : null;
+  const selectionModifier = await moduleSelectionModifier({
+    articleId, sourceId: input.sourceId ?? "", score: out.score, sum: rawSum, threshold: out.threshold,
+  });
+  let selectionReason: string | null = null;
+  if (selectionModifier?.exclude) {
+    out.selected = false;
+    selectionReason = selectionModifier.reason ?? "excluded_by_module";
+  } else if (selectionModifier?.factor !== undefined && selectionModifier.factor < 1 && out.selected && rawSum !== null && out.threshold !== null) {
+    const factor = Math.max(0, selectionModifier.factor);
+    if (rawSum * factor < out.threshold * SCORE_CALLS) {
+      out.selected = false;
+      selectionReason = selectionModifier.reason ?? "downweighted_by_module";
+    }
+  }
   const receiptIds = [
     run.prefilter.receiptId, ...(run.scores?.receiptIds ?? []), ...(run.writing?.receiptIds ?? []), ...(run.structure ? [run.structure.receiptId] : []),
   ];
@@ -552,6 +568,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
     ...(w ? { writer: w.kind, writerModel: w.model, itemType: w.itemType ?? null, authorRole: w.authorRole ?? null } : {}),
     ...(w?.identityGuard?.outcome === "fallback" ? { identityGuard: w.identityGuard } : {}),
     scope: out.scope, fact: out.fact,
+    ...(selectionModifier ? { selectionModifier: { ...selectionModifier, ...(selectionReason ? { applied: selectionReason } : {}) } } : {}),
   };
   const committed = await sql.begin(async (tx) => {
     const [current] = await tx<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${articleId} FOR UPDATE`;

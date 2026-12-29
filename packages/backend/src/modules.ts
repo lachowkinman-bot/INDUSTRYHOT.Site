@@ -282,6 +282,18 @@ export interface ServerModule {
   storyOrigin?: () => string | null;
   /** More keys a feedback sender is known by; a ban under any of them holds (operations/feedback.ts). */
   feedbackKeys?: (ip: string) => string[];
+  /** Runs after the engine seed to sync versioned source packs (scripts/seed.ts). */
+  sourcePackSync?: () => Promise<unknown>;
+  /** A non-null reason makes automatic collection skip this source (manual force fetches bypass it). */
+  sourceGuard?: (sourceId: string) => Promise<string | null>;
+  /** Called after a collection run records its outcome, with the raw run result. */
+  onSourceFetchOutcome?: (outcome: { sourceId: string; status: "ok" | "failed" | "skipped"; found: number; error?: string; budget?: boolean }) => Promise<void>;
+  /** Adjusts one analysis' admission after scoring: exclude it or apply a bounded score factor. */
+  selectionModifier?: (input: { articleId: string; sourceId: string; score: number | null; sum: number | null; threshold: number | null }) => Promise<{ exclude?: boolean; factor?: number; reason?: string } | null>;
+  /** Records field-level local choices when an administrator edits a source. */
+  onSourceEdited?: (change: { sourceId: string; before: Record<string, unknown>; after: Record<string, unknown>; actor: string }, db: Db) => Promise<void>;
+  /** A non-null reason pauses paid model calls from the admin switches. */
+  modelCallsBlocked?: () => Promise<string | null>;
 }
 
 export function defineServerModule(module: ServerModule): ServerModule {
@@ -320,4 +332,38 @@ export async function emit<K extends Exclude<keyof EngineHooks, "requestAnswered
     const handler = m.on?.[hook] as ((...a: Parameters<EngineHooks[K]>) => Promise<void>) | undefined;
     if (handler) await handler(...args);
   }
+}
+
+/** First installed module's guard reason for skipping automatic collection, if any. */
+export async function moduleSourceBlock(sourceId: string): Promise<string | null> {
+  for (const m of installed) if (m.sourceGuard) {
+    const reason = await m.sourceGuard(sourceId);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+/** First non-null selection adjustment from the installed modules. */
+export async function moduleSelectionModifier(input: Parameters<NonNullable<ServerModule["selectionModifier"]>>[0]) {
+  for (const m of installed) if (m.selectionModifier) {
+    const result = await m.selectionModifier(input);
+    if (result) return result;
+  }
+  return null;
+}
+
+/** Tell installed modules about a collection outcome without letting a module break collection. */
+export async function emitSourceFetchOutcome(outcome: Parameters<NonNullable<ServerModule["onSourceFetchOutcome"]>>[0]): Promise<void> {
+  for (const m of installed) if (m.onSourceFetchOutcome) {
+    try { await m.onSourceFetchOutcome(outcome); } catch { /* a guard failure must not fail collection */ }
+  }
+}
+
+/** First installed module's reason to pause paid model calls, if any. */
+export async function moduleModelCallsBlocked(): Promise<string | null> {
+  for (const m of installed) if (m.modelCallsBlocked) {
+    const reason = await m.modelCallsBlocked();
+    if (reason) return reason;
+  }
+  return null;
 }

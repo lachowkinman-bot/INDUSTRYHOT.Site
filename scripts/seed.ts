@@ -6,6 +6,8 @@ import path from "node:path";
 import { REPO_ROOT } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { assertSupportedConfig } from "@aihot/backend/sources/config-keys";
+import { installModules, serverModules } from "@aihot/backend/modules";
+import { SERVER_MODULES } from "@aihot/site/modules/server";
 
 interface SeedSource {
   id: string;
@@ -37,4 +39,8 @@ for (const s of sources) {
   added += inserted.length;
 }
 console.log(`sources: ${added} added, ${sources.length - added} already there`);
+installModules(SERVER_MODULES);
+for (const module of serverModules()) {
+  if (module.sourcePackSync) await module.sourcePackSync();
+}
 await closeDb();

@@ -190,6 +190,14 @@ export async function updateSource(id: string, input: { patch: unknown; version:
         WHERE a.source_id = ${id} AND NOT EXISTS (
           SELECT 1 FROM analyses an WHERE an.article_id = a.id AND an.input_revision = a.revision AND an.relevance IS NOT NULL)`;
     }
+    for (const m of serverModules()) {
+      if (m.onSourceEdited) await m.onSourceEdited({
+        sourceId: id,
+        before: before as Record<string, unknown>,
+        after: after as Record<string, unknown>,
+        actor,
+      }, tx);
+    }
     await audit(actor, "source.update", `source:${id}`, input.reason ?? null,
       { ...Object.fromEntries(keys.map((k) => [k, before[k]])), ...(kindChanged ? { cursor: before.cursor } : {}) },
       { ...patch, ...(kindChanged ? { cursor } : {}) }, { db: tx });

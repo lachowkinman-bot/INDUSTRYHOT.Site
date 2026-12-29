@@ -6,6 +6,7 @@ import { identityKeyForUrl } from "../lib/url.ts";
 import { sha256 } from "../lib/ids.ts";
 import { enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
+import { emitSourceFetchOutcome, moduleSourceBlock } from "../modules.ts";
 import { BudgetExceededError, completeReceipt } from "../providers/receipts.ts";
 import { fetchRss } from "./rss.ts";
 import { fetchDetail, fetchWebList, isCallToActionTitle, needsTitle, type DetailNeed } from "./web-list.ts";
@@ -104,6 +105,10 @@ export async function collectSource(sourceId: string, opts: { force?: boolean } 
   const source = await loadSource(sourceId);
   if (!source) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0, error: "missing" };
   if (!source.enabled && !opts.force) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0, error: "paused" };
+  if (!opts.force) {
+    const blocked = await moduleSourceBlock(sourceId);
+    if (blocked) return { sourceId, status: "skipped", found: 0, created: 0, revised: 0, error: blocked };
+  }
   if (source.kind === "mp_account" || source.kind === "external") {
     // WeChat accounts are reconciled by the mp job; external sources only receive reports.
     return { sourceId, status: "skipped", found: 0, created: 0, revised: 0 };
@@ -253,11 +258,14 @@ export async function collectSource(sourceId: string, opts: { force?: boolean } 
       await recordFetch(tx, sourceId, run!.id, { found, created, detail, cursor: nextCursor });
       for (const receiptId of paidReceiptIds) await completeReceipt(tx, receiptId);
     });
+    await emitSourceFetchOutcome({ sourceId, status: "ok", found });
     return { sourceId, status: "ok", found, created, revised };
   } catch (error) {
     if (shutdownSignal.signal.aborted) throw error;
     const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
-    await recordFetch(sql, sourceId, run!.id, { found, created, detail: null, error: message, budget: error instanceof BudgetExceededError });
+    const budget = error instanceof BudgetExceededError;
+    await recordFetch(sql, sourceId, run!.id, { found, created, detail: null, error: message, budget });
+    await emitSourceFetchOutcome({ sourceId, status: "failed", found, error: message, budget });
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }

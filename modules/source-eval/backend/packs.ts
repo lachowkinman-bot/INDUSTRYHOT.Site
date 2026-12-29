@@ -1,0 +1,293 @@
+// Versioned source packs keyed by domain and country, field-level local overrides, and upgrade merging.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { REPO_ROOT } from "@aihot/backend/config";
+import { sql, type Db } from "@aihot/backend/db";
+import { CATEGORIES } from "@aihot/industry/taxonomy";
+import { transitionState } from "./guard.ts";
+
+export interface PackSource {
+  id: string;
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  tier?: string;
+  owner_entity_id?: string | null;
+  participation_mode?: string;
+  interval_minutes?: number;
+  tags?: string[];
+  site_fulltext?: boolean;
+  syndicate_fulltext?: boolean;
+  verification?: Record<string, unknown>;
+}
+
+export interface SourcePack {
+  domain: string;
+  country: string;
+  version: string;
+  sources: PackSource[];
+}
+
+export interface PackEntryRow {
+  source_id: string;
+  pack_domain: string;
+  pack_country: string;
+  domain: string;
+  country: string;
+  dimension: string;
+  status: string;
+  pack_version: string;
+  source: PackSource;
+  conflicts: Record<string, { base: unknown; local: unknown; incoming: unknown }>;
+  updated_at: Date;
+}
+
+export const PACK_FIELDS = [
+  "name", "kind", "config", "tier", "owner_entity_id", "participation_mode",
+  "interval_minutes", "tags", "site_fulltext", "syndicate_fulltext",
+] as const;
+
+type Field = (typeof PACK_FIELDS)[number];
+
+const categoryLabel = new Map<string, string>(CATEGORIES.map((c) => [c.label, c.key]));
+
+function metadata(source: PackSource): { domain: string; country: string; dimension: string; audit: string } {
+  const tags = source.tags ?? [];
+  let domain = "";
+  let country = "";
+  let dimension = "";
+  for (const tag of tags) {
+    if (categoryLabel.has(tag)) domain = categoryLabel.get(tag)!;
+  }
+  if (tags.length >= 3 && ["用工", "薪税", "社保", "工作许可"].includes(tags[1]!)) {
+    country = tags[0]!;
+    dimension = tags[1]!;
+    if (!domain) domain = "hr";
+  }
+  if (!domain) domain = "hr";
+  const notes = typeof source.verification?.notes === "string" ? source.verification.notes : "";
+  const unreachable = source.verification?.reachable === false;
+  const audit = /建议下线/.test(notes) ? "pending_offline" : unreachable ? "unverified_network" : "";
+  return { domain, country, dimension, audit };
+}
+
+/** Build the baseline domain/country packs from the existing source seed data. */
+export function loadBaselinePacks(): SourcePack[] {
+  const parsed = JSON.parse(readFileSync(path.join(REPO_ROOT, "industry/sources.json"), "utf8")) as { sources: PackSource[] };
+  const groups = new Map<string, { domain: string; country: string; sources: PackSource[] }>();
+  for (const source of parsed.sources) {
+    const meta = metadata(source);
+    const key = `${meta.domain}\u0000${meta.country}`;
+    if (!groups.has(key)) groups.set(key, { domain: meta.domain, country: meta.country, sources: [] });
+    groups.get(key)!.sources.push(source);
+  }
+  return [...groups.values()].map((group) => {
+    const body = sortJson(group.sources);
+    const version = createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 16);
+    return { domain: group.domain, country: group.country, version, sources: group.sources };
+  }).sort((a, b) => `${a.domain}\0${a.country}`.localeCompare(`${b.domain}\0${b.country}`));
+}
+
+function sortJson<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(sortJson) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, sortJson(v)])) as T;
+  }
+  return value;
+}
+
+function packSourceRow(source: PackSource, version: string) {
+  const meta = metadata(source);
+  return {
+    id: source.id,
+    name: source.name,
+    kind: source.kind,
+    config: source.config,
+    tier: source.tier ?? "T2",
+    first_party: (source.tier ?? "T2") === "T1",
+    owner_entity_id: source.owner_entity_id ?? null,
+    participation_mode: source.participation_mode ?? "editorial",
+    interval_minutes: source.interval_minutes ?? 60,
+    tags: source.tags ?? [],
+    site_fulltext: source.site_fulltext ?? false,
+    syndicate_fulltext: source.syndicate_fulltext ?? false,
+    ...meta,
+    version,
+  };
+}
+
+async function insertSourceFromPack(db: Db, source: PackSource, version: string): Promise<boolean> {
+  const row = packSourceRow(source, version);
+  const inserted = await db<{ id: string }[]>`
+    INSERT INTO sources (id, name, kind, config, tier, first_party, owner_entity_id, participation_mode,
+      interval_minutes, tags, site_fulltext, syndicate_fulltext, enabled, next_fetch_at)
+    VALUES (${row.id}, ${row.name}, ${row.kind}, ${db.json(row.config as never)}, ${row.tier}, ${row.first_party},
+      ${row.owner_entity_id}, ${row.participation_mode}, ${row.interval_minutes}, ${row.tags}, ${row.site_fulltext},
+      ${row.syndicate_fulltext}, true, now())
+    ON CONFLICT (id) DO NOTHING RETURNING id`;
+  void version;
+  return inserted.length > 0;
+}
+
+async function updateSourceFields(db: Db, sourceId: string, fields: Field[], source: PackSource) {
+  if (!fields.length) return;
+  const values = Object.fromEntries(fields.map((field) => [field, (source as unknown as Record<string, unknown>)[field] ?? null]));
+  await db`UPDATE sources SET ${db(values as never, ...fields)}, updated_at = now() WHERE id = ${sourceId}`;
+}
+
+/** Apply one set of packs transactionally, preserving field-level local overrides. */
+export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promise<{ packs: number; updated: number; pending: number; deprecated: number; conflicts: number }> {
+  let updated = 0, pending = 0, deprecated = 0, conflicts = 0;
+  for (const pack of packs) {
+    await sql.begin(async (tx) => {
+      const [existingPack] = await tx<{ version: string }[]>`SELECT version FROM source_eval_packs WHERE domain = ${pack.domain} AND country = ${pack.country} FOR UPDATE`;
+      const oldEntries = await tx<PackEntryRow[]>`SELECT source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at
+        FROM source_eval_pack_entries WHERE pack_domain = ${pack.domain} AND pack_country = ${pack.country}`;
+      const oldById = new Map(oldEntries.map((entry) => [entry.source_id, entry]));
+      const baseline = !existingPack;
+      const incomingIds = new Set(pack.sources.map((source) => source.id));
+      for (const source of pack.sources) {
+        const meta = metadata(source);
+        const old = oldById.get(source.id);
+        if (baseline) {
+          await insertSourceFromPack(tx, source, pack.version);
+          await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
+            VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())
+            ON CONFLICT (source_id) DO UPDATE SET pack_domain = EXCLUDED.pack_domain, pack_country = EXCLUDED.pack_country,
+              domain = EXCLUDED.domain, country = EXCLUDED.country, dimension = EXCLUDED.dimension,
+              pack_version = EXCLUDED.pack_version, source = EXCLUDED.source, updated_at = now()`;
+          continue;
+        }
+        if (!old) {
+          const [existingSource] = await tx<{ id: string }[]>`SELECT id FROM sources WHERE id = ${source.id}`;
+          if (existingSource) {
+            await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
+              VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'active', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())`;
+          } else {
+            pending += 1;
+            await tx`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at)
+              VALUES (${source.id}, ${pack.domain}, ${pack.country}, ${meta.domain}, ${meta.country}, ${meta.dimension}, 'pending', ${pack.version}, ${tx.json(source as never)}, '{}'::jsonb, now())`;
+          }
+          continue;
+        }
+        if (old.pack_version === pack.version) continue;
+        const overrides = await tx<{ field: string; value: unknown }[]>`SELECT field, value FROM source_eval_overrides WHERE source_id = ${source.id}`;
+        const overrideMap = new Map(overrides.map((o) => [o.field, o.value]));
+        const changedFields: Field[] = [];
+        const nextConflicts: Record<string, { base: unknown; local: unknown; incoming: unknown }> = {};
+        for (const field of PACK_FIELDS) {
+          const beforeValue = (old.source as unknown as Record<string, unknown>)[field];
+          const afterValue = (source as unknown as Record<string, unknown>)[field];
+          if (JSON.stringify(beforeValue) === JSON.stringify(afterValue)) continue;
+          if (overrideMap.has(field)) {
+            nextConflicts[field] = { base: beforeValue, local: overrideMap.get(field), incoming: afterValue };
+            conflicts += 1;
+          } else changedFields.push(field);
+        }
+        if (changedFields.length) {
+          await updateSourceFields(tx, source.id, changedFields, source);
+          updated += 1;
+        }
+        const mergedConflicts = { ...(old.conflicts ?? {}), ...nextConflicts };
+        await tx`UPDATE source_eval_pack_entries SET domain = ${meta.domain}, country = ${meta.country}, dimension = ${meta.dimension},
+          pack_version = ${pack.version}, source = ${tx.json(source as never)}, conflicts = ${tx.json(mergedConflicts as never)},
+          updated_at = now() WHERE source_id = ${source.id}`;
+      }
+      for (const old of oldEntries) {
+        if (incomingIds.has(old.source_id) || old.status === "deprecated") continue;
+        deprecated += 1;
+        await tx`UPDATE source_eval_pack_entries SET status = 'deprecated', updated_at = now() WHERE source_id = ${old.source_id}`;
+        await transitionState(old.source_id, "quarantined", "deprecated", actor, { pack: `${pack.domain}/${pack.country}` }, { next_probe_at: null });
+      }
+      await tx`INSERT INTO source_eval_packs (domain, country, version, applied_at) VALUES (${pack.domain}, ${pack.country}, ${pack.version}, now())
+        ON CONFLICT (domain, country) DO UPDATE SET version = EXCLUDED.version, applied_at = now()`;
+    });
+  }
+  return { packs: packs.length, updated, pending, deprecated, conflicts };
+}
+
+export async function syncBaselinePacks() {
+  return syncPacks(loadBaselinePacks());
+}
+
+/** Record field-level local choices when the admin edits a source. */
+export async function applySourceOverride(change: {
+  sourceId: string; before: Record<string, unknown>; after: Record<string, unknown>; actor: string;
+}, db: Db = sql): Promise<void> {
+  const [entry] = await db<{ pack_version: string }[]>`SELECT pack_version FROM source_eval_pack_entries WHERE source_id = ${change.sourceId}`;
+  for (const field of PACK_FIELDS) {
+    if (!(field in change.after)) continue;
+    if (JSON.stringify(change.before[field]) === JSON.stringify(change.after[field])) continue;
+    await db`INSERT INTO source_eval_overrides (source_id, field, value, base_version, updated_at)
+      VALUES (${change.sourceId}, ${field}, ${db.json(change.after[field] as never)}, ${entry?.pack_version ?? null}, now())
+      ON CONFLICT (source_id, field) DO UPDATE SET value = EXCLUDED.value, base_version = EXCLUDED.base_version, updated_at = now()`;
+  }
+}
+
+export async function restoreOverride(sourceId: string, field: Field, actor: string) {
+  const [entry] = await sql<{ source: PackSource; pack_version: string }[]>`SELECT source, pack_version FROM source_eval_pack_entries WHERE source_id = ${sourceId}`;
+  if (!entry) throw new Error("source is not in a pack");
+  const value = (entry.source as unknown as Record<string, unknown>)[field] ?? null;
+  await sql.begin(async (tx) => {
+    await updateSourceFields(tx, sourceId, [field], entry.source);
+    await tx`DELETE FROM source_eval_overrides WHERE source_id = ${sourceId} AND field = ${field}`;
+    await tx`UPDATE source_eval_pack_entries SET conflicts = conflicts - ${field}, updated_at = now() WHERE source_id = ${sourceId}`;
+  });
+  void actor;
+  return value;
+}
+
+export async function resolveConflict(sourceId: string, field: string, choice: "local" | "pack", actor: string) {
+  if (!(PACK_FIELDS as readonly string[]).includes(field)) throw Object.assign(new Error("unknown pack field"), { statusCode: 400 });
+  const [entry] = await sql<{ source: PackSource; conflicts: Record<string, { base: unknown; local: unknown; incoming: unknown }>; pack_version: string }[]>`
+    SELECT source, conflicts, pack_version FROM source_eval_pack_entries WHERE source_id = ${sourceId} FOR UPDATE`;
+  if (!entry) throw Object.assign(new Error("source is not in a pack"), { statusCode: 400 });
+  const conflict = entry.conflicts?.[field];
+  if (!conflict) throw Object.assign(new Error("no conflict for this field"), { statusCode: 400 });
+  await sql.begin(async (tx) => {
+    if (choice === "pack") {
+      await updateSourceFields(tx, sourceId, [field as Field], entry.source);
+      await tx`DELETE FROM source_eval_overrides WHERE source_id = ${sourceId} AND field = ${field}`;
+    } else {
+      await tx`UPDATE source_eval_overrides SET base_version = ${entry.pack_version}, updated_at = now() WHERE source_id = ${sourceId} AND field = ${field}`;
+    }
+    await tx`UPDATE source_eval_pack_entries SET conflicts = conflicts - ${field}, updated_at = now() WHERE source_id = ${sourceId}`;
+  });
+  void actor;
+  return { sourceId, field, choice };
+}
+
+/** Admin enables a pending or deprecated pack entry as a local source. */
+export async function enablePackSource(sourceId: string, actor: string) {
+  const [entry] = await sql<PackEntryRow[]>`SELECT source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at
+    FROM source_eval_pack_entries WHERE source_id = ${sourceId}`;
+  if (!entry) throw Object.assign(new Error("pack entry not found"), { statusCode: 404 });
+  await sql.begin(async (tx) => {
+    const inserted = await insertSourceFromPack(tx, entry.source, entry.pack_version);
+    if (!inserted) {
+      const fields = [...PACK_FIELDS];
+      const values = Object.fromEntries(fields.map((field) => [field, (entry.source as unknown as Record<string, unknown>)[field] ?? null]));
+      await tx`UPDATE sources SET ${tx(values as never, ...fields)}, enabled = true, updated_at = now() WHERE id = ${sourceId}`;
+    }
+    await tx`UPDATE source_eval_pack_entries SET status = 'active', updated_at = now() WHERE source_id = ${sourceId}`;
+  });
+  await transitionState(sourceId, "normal", "pack_enabled", actor, {}, { next_probe_at: null, override_by: actor, recovery_streak: 0, fail_streak: 0, structural_streak: 0 });
+  return { sourceId, status: "active" };
+}
+
+export async function listPackEntries(): Promise<PackEntryRow[]> {
+  return sql<PackEntryRow[]>`SELECT source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at
+    FROM source_eval_pack_entries ORDER BY domain, country, source_id`;
+}
+
+export async function listPacks() {
+  return sql<{ domain: string; country: string; version: string; applied_at: Date }[]>`SELECT domain, country, version, applied_at FROM source_eval_packs ORDER BY domain, country`;
+}
+
+export async function listOverrides() {
+  return sql<{ source_id: string; field: string; value: unknown; base_version: string | null; updated_at: Date }[]>`
+    SELECT source_id, field, value, base_version, updated_at FROM source_eval_overrides ORDER BY source_id, field`;
+}
+
+export { metadata as sourceMetadata };

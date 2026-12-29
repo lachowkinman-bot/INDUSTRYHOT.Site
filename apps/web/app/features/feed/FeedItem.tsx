@@ -50,6 +50,12 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
             {item.sameEvent ? <SameEventBadge /> : <SelectedBadge />}
           </span>
         )}
+        {(!group || group.reportCount <= 1) && (
+          <span className="rounded-full bg-bg-sunk px-1.5 py-0.5 text-[11px] text-ink-4" title="当前仅有单一来源报道">单一来源</span>
+        )}
+        {item.source.firstParty === false && (
+          <span className="rounded-full bg-bg-sunk px-1.5 py-0.5 text-[11px] text-ink-4" title="非官方一手来源，注意核对原文">二手转述</span>
+        )}
         <span className="ml-auto flex shrink-0 items-center gap-1 pl-2 lg:gap-1.5">
           <span className="hidden lg:inline-flex">
             <ScoreLabel score={item.score} />

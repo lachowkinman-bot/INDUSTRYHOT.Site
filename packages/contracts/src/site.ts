@@ -5,6 +5,8 @@ import type { CategoryKey, ChannelKey } from "./taxonomy.ts";
 export interface SourceRef {
   /** The name readers see (publication/rules.ts publicSourceName), as is every source name here. */
   name: string;
+  /** T1 official/first-party source; false marks a secondary report for the provenance hint. */
+  firstParty?: boolean;
 }
 
 export interface MediaView {
