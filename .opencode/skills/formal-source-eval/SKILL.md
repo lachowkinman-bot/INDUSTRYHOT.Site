@@ -34,4 +34,4 @@ To verify the checker can fail, temporarily break the real code (for example cla
 
 Record the sync commit at which the covered code was last confirmed. If `weights.ts` or the weight formula changes, update the bounds/assertions and re-run the must-fail test; then move the sync commit forward.
 
-**Sync commit:** `4d30c32`
+**Sync commit:** `8210e02`
