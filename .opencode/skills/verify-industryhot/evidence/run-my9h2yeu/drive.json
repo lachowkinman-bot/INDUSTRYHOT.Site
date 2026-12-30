@@ -1,0 +1,50 @@
+{
+  "public home renders": {
+    "pass": true,
+    "detail": "HTTP 200, 28785 bytes"
+  },
+  "public home exposes no quality metrics": {
+    "pass": true,
+    "detail": ""
+  },
+  "admin source-eval page renders through web proxy": {
+    "pass": true,
+    "detail": "HTTP 200, 528184 bytes"
+  },
+  "admin status API through web proxy": {
+    "pass": true,
+    "detail": "HTTP 200"
+  },
+  "readiness status has settings and guard counts": {
+    "pass": true,
+    "detail": ""
+  },
+  "admin sources API through web proxy": {
+    "pass": true,
+    "detail": "HTTP 200"
+  },
+  "baseline source pack seeded": {
+    "pass": true,
+    "detail": "total 190"
+  },
+  "admin source rows include domain/country slices": {
+    "pass": true,
+    "detail": ""
+  },
+  "admin weights API through web proxy": {
+    "pass": true,
+    "detail": "HTTP 200"
+  },
+  "admin insights API through web proxy": {
+    "pass": true,
+    "detail": "HTTP 200"
+  },
+  "admin write through web proxy (weights pause)": {
+    "pass": true,
+    "detail": "HTTP 200"
+  },
+  "admin write restore (weights resume)": {
+    "pass": true,
+    "detail": "HTTP 200"
+  }
+}

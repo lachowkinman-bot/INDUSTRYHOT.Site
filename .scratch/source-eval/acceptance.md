@@ -38,3 +38,29 @@ Round-3 follow-up review (`ses_d3bde7b07ffe1It2jgwDjpo8A9`, head `c3fec9c`) foun
 - Real-app verification `verify-industryhot` — launch/doctor/drive/stop pass; evidence `.opencode/skills/verify-industryhot/evidence/run-my9evjr0/drive.json` (local run artifacts are gitignored; drive.json committed)
 - Formal `formal-source-eval` — `checked: 406425`, ok true; must-fail proven earlier
 - Release state: not requested
+
+## Final L5 review rounds (Muse Ember 1.1)
+
+- Final Standards review at `e39ce70` (`ses_d3b92ee4fffeAozgwWRE67WugV`): no blocking findings; judgement items country coverage, duplicated enable logic, hook docs, duplicate spec.
+- Final Spec review at `e39ce70` (`ses_d3b92ee4effe2WvDlY1gxuDXct`): blocking finding on unreachable single-source label; fixed in `250237f` using `additionalSourceCount === 0`; follow-up confirmed **no blocking findings** (`ses_d3b7d48a5ffeIVLDTpRxvDQbYI`).
+- Final2 adversaries at `7d7e648`:
+  - A (`ses_d3b7d48a4ffeey6cYPsH5KTiLh`): Phase B failed/interrupted not auto-retried, far-future/malformed lease edge, Phase A detached workers after failure — fixed in `e427325`; retest **no verified findings**.
+  - B (`ses_d3b7d48a3ffemW0wHqTsodB4ET`): pack re-add still deprecated, local ID claimed by pack, convergence/revert false conflicts, outbound slice based on capped sample, feedback attribution divergence, stale-running lease contention, future/hidden exposure/sample, insights sampleCount bound — fixed in `e427325`; retest only remaining finding: `sources/:id/action enable` on pending entry with existing source row did not activate — fixed in `8e24e34` with regression test; all others verified fixed.
+  - C (`ses_d3b7d48a1ffeoFuMZhgIlXCiX4`): groups reports ignored country, insights import not transactional with audit, MCP country not trimmed, RSS duplicate country dropped filter, Agent guide/llms lacked country, snapshot/v1 non-eligible alignment — fixed in `e427325`; retest **no verified findings**.
+  - D (`ses_d3b7d48a0ffezK4aIRoVqdjOgS`): pack-only active enable 404, feedback/review note type, lastModelError empty model/whitespace, lease far-future, badge — fixed in `e427325`; retest only remaining finding: whitespace-only model filter — fixed in `8e24e34`; all others verified fixed.
+- Combined independent Standards+Spec review at `e427325` (`ses_d3b6b0ab1ffeLRvppHFK44kYCV`): **no blocking findings**.
+- Duplicate `docs/specs/source-eval.md` removed in `250237f`; canonical spec is `.scratch/source-eval/spec.md`.
+
+## Final evidence at code head `8e24e34` (acceptance/docs commit follows without code changes)
+
+- `npm run typecheck` — exit 0
+- `npm run build -w @aihot/web` — exit 0
+- `npm run lint:source-eval` — `packs: 84, sources: 190, compliance: 100, problems: []`
+- `node scripts/check-migrations.ts --base main` — pass
+- `modules/source-eval/tests/source-eval.test.ts` — **34/34 pass**
+- `modules/source-eval/tests/invariants.standalone.test.ts` — **3/3 pass**
+- Targeted regression suite (`architecture`, `publication`, `reports`, `topics`, `public-categories`, `pool-relevance`, `source-health`, `reading`, `reading-group-performance`, `seats`, `content-publication`, `timeline-group-scope`, `independent-selected`, `backend-read-load`, `report-outlets`, `category-corrections`, `agent-public`, `rss-conditional`, module tests) — **149/149 pass**
+- Full `npm test` on this environment — 756 tests / 730 pass / 23 failures, all environment/compat baseline classes (Windows shutdown/pg_dump/sh/openssl/HTTP-header child-process/Playwright missing/concurrency DB-copy flakes), covered by the recorded user waiver; business gates above pass on clean per-file DBs
+- `formal-source-eval` — `{"ok":true,"checked":406425,...}`; must-fail test performed at final code (temporarily returning 1.2 from `boundWeightFactor` → `COUNTEREXAMPLE boundWeightFactor out of bounds`, exit 1; restored and green)
+- Real-app verification `verify-industryhot` — launch/doctor/drive/stop pass; evidence `.opencode/skills/verify-industryhot/evidence/run-my9h2yeu/drive.json` (drive.json committed; local artifacts gitignored)
+- Release state: not requested (no deployment, no switch enabled in production)
