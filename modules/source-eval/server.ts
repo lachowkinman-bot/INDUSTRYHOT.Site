@@ -197,6 +197,7 @@ export const sourceEvalServer: ServerModule = {
   async analysisPrecheck(input) {
     const [entry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${input.sourceId}`;
     if (entry?.status === "deprecated") return { skip: true, reason: "deprecated_source" };
+    if (entry?.status === "pending") return { skip: true, reason: "pending_source" };
     const [state] = await sql<{ state: string; reason: string }[]>`SELECT state, reason FROM source_eval_states WHERE source_id = ${input.sourceId}`;
     if (state?.state === "quarantined") return { skip: true, reason: `quarantined:${state.reason}` };
     return null;
@@ -235,7 +236,7 @@ export const sourceEvalServer: ServerModule = {
         FROM budgets b ORDER BY b.service`;
       const [lastModelError] = await sql<{ service: string; model: string | null; error: string; started_at: Date }[]>`
         SELECT service, model, left(error, 200) AS error, started_at FROM receipt_attempts
-        WHERE origin = 'live' AND model IS NOT NULL AND error IS NOT NULL AND error <> ''
+        WHERE origin = 'live' AND model IS NOT NULL AND model <> '' AND error IS NOT NULL AND btrim(error) <> ''
         ORDER BY started_at DESC LIMIT 1`;
       return {
         llmKeyConfigured: !!credential("models", "LLM_API_KEY"),
@@ -317,7 +318,7 @@ export const sourceEvalServer: ServerModule = {
         return result;
       }
       if (b.action === "enable") {
-        if (packEntry && packEntry.status !== "active") {
+        if (packEntry && !existing) {
           const result = await enablePackSource(id, admin.name);
           await audit(admin.name, "source-eval.pack.enable", `source:${id}`, null, null, { sourceId: id });
           return result;
@@ -400,8 +401,9 @@ export const sourceEvalServer: ServerModule = {
       return { rows: await listFeedback(), stats: await feedbackStats(), trend };
     }));
     app.post("/api/admin/source-eval/feedback", adminRoute(async (req, _reply, admin) => {
-      const b = body<{ articleId?: string; verdict?: "useful" | "useless" | "inaccurate"; note?: string }>(req);
+      const b = body<{ articleId?: string; verdict?: "useful" | "useless" | "inaccurate"; note?: unknown }>(req);
       if (!b.articleId || !b.verdict) throw Object.assign(new Error("articleId and verdict are required"), { statusCode: 400 });
+      if (b.note !== undefined && typeof b.note !== "string") throw Object.assign(new Error("note must be a string"), { statusCode: 400 });
       const result = await setFeedback({ articleId: b.articleId, verdict: b.verdict, note: b.note, actor: admin.name });
       await audit(admin.name, "source-eval.feedback.set", `content:${b.articleId}`, b.note ?? null, null, result);
       return result;
@@ -412,7 +414,8 @@ export const sourceEvalServer: ServerModule = {
       return { deleted };
     }));
     app.post("/api/admin/source-eval/feedback/:articleId/review", adminRoute(async (req, _reply, admin) => {
-      const b = body<{ note?: string }>(req);
+      const b = body<{ note?: unknown }>(req);
+      if (b.note !== undefined && typeof b.note !== "string") throw Object.assign(new Error("note must be a string"), { statusCode: 400 });
       const result = await reviewInaccurateFeedback(param(req, "articleId"), b.note ?? "已复核", admin.name);
       await audit(admin.name, "source-eval.feedback.review", `content:${param(req, "articleId")}`, b.note ?? null, null, result);
       return result;
@@ -434,9 +437,11 @@ export const sourceEvalServer: ServerModule = {
     app.get("/api/admin/source-eval/insights/export", adminRoute(async () => exportInsightData()));
     app.post("/api/admin/source-eval/insights/import", adminRoute(async (req, _reply, admin) => {
       const b = body<{ data?: unknown }>(req);
-      const result = await importInsightData(b.data ?? b, admin.name);
-      await audit(admin.name, "source-eval.insights.import", "source-eval:insights", null, null, { imported: result.imported });
-      return result;
+      return sql.begin(async (tx) => {
+        const result = await importInsightData(b.data ?? b, admin.name, tx);
+        await audit(admin.name, "source-eval.insights.import", "source-eval:insights", null, null, { imported: result.imported }, { db: tx });
+        return result;
+      });
     }));
     app.get("/api/admin/source-eval/insights/imported", adminRoute(async () => ({ summary: await importedSummary() })));
 

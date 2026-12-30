@@ -280,6 +280,7 @@ export function agentGuide(): string {
     `| ${subjectAfter("今天、过去 24 小时", "圈")}的重点 | ${u("/latest")} |`,
     `| 最近一周 | ${u("/latest?window=7d")} |`,
     `| 只看某一类 | 加 category=${categories.slice(0, -1).join("、")}或 ${categories.at(-1)} |`,
+    "| 只看某个国家/地区 | 加 country=日本、country=德国 等来源标签 |",
     "| 全部公开动态，不只精选 | 加 mode=all |",
     "| 多看几条 | 加 limit=20（1–30，默认 10） |",
     `| 某家公司、产品、模型、人物或话题 | ${u("/search?q=关键词")}（最近 7 天；只看今天加 window=24h） |`,

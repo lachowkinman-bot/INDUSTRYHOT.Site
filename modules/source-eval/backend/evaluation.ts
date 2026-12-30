@@ -8,6 +8,7 @@ import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings, type ModuleSettings } from "./settings.ts";
 import { applyAuditOutcome, applyProbeOutcome, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
+import { listedCondition, selectedCondition } from "@aihot/backend/publication/scope";
 
 const PHASE_A_LOCK = "phase_a_lock";
 const PHASE_B_LOCK = "phase_b_lock";
@@ -17,15 +18,22 @@ async function acquireRunLease(key: string, staleMs: number): Promise<string | n
   const owner = randomUUID();
   return sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${`source-eval-lease:${key}`}))`;
-    const [row] = await tx<{ value: unknown }[]>`SELECT value FROM source_eval_settings WHERE key = ${key}`;
-    if (row) {
-      const value = row.value && typeof row.value === "object" ? row.value as Record<string, unknown> : {};
+    const row = await tx<{ value: unknown; updated_at: Date }[]>`SELECT value, updated_at FROM source_eval_settings WHERE key = ${key}`;
+    if (row && row[0]) {
+      const value = row[0].value && typeof row[0].value === "object" ? row[0].value as Record<string, unknown> : {};
       const expiresRaw = value.expiresAt;
       const atRaw = value.at;
       const expires = typeof expiresRaw === "string" ? Date.parse(expiresRaw) : NaN;
       const at = typeof atRaw === "string" ? Date.parse(atRaw) : NaN;
-      const until = Number.isFinite(expires) ? expires : Number.isFinite(at) ? at + staleMs : NaN;
-      if (Number.isFinite(until) && until > Date.now()) return null;
+      const updated = new Date(row[0].updated_at).getTime();
+      if (Number.isFinite(at) || Number.isFinite(expires)) {
+        const candidates: number[] = [];
+        if (Number.isFinite(at)) candidates.push(at + staleMs);
+        if (Number.isFinite(expires)) candidates.push(expires);
+        if (Number.isFinite(updated)) candidates.push(updated + staleMs);
+        const until = Math.min(...candidates);
+        if (Number.isFinite(until) && until > Date.now()) return null;
+      }
     }
     const now = Date.now();
     await tx`INSERT INTO source_eval_settings (key, value, updated_at) VALUES (${key}, ${tx.json({ at: new Date(now).toISOString(), expiresAt: new Date(now + staleMs).toISOString(), owner } as never)}, now())
@@ -76,14 +84,27 @@ async function auditReviewFor(sourceId: string): Promise<{ review: boolean; note
 async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
+  let firstError: unknown;
+  let failed = false;
   const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length || 1)) }, async () => {
     for (;;) {
+      if (failed) return;
       const index = next++;
       if (index >= items.length) return;
-      out[index] = await fn(items[index]!);
+      try {
+        out[index] = await fn(items[index]!);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
     }
   });
+  // Wait for already-started workers to settle before the caller releases the Phase A lease.
   await Promise.all(workers);
+  if (failed) throw firstError;
   return out;
 }
 
@@ -106,7 +127,7 @@ export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } =
   try {
     const allSources = await sql<{ id: string; domain: string | null }[]>`
       SELECT s.id, e.domain FROM sources s LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id
-      WHERE s.enabled = true AND coalesce(e.status, 'local') <> 'deprecated' ORDER BY s.id`;
+      WHERE s.enabled = true AND coalesce(e.status, 'local') NOT IN ('pending', 'deprecated') ORDER BY s.id`;
     const sources = allSources.filter((row) => !row.domain || settings.domain_auto_run[row.domain] !== false);
     const counts = emptyCounts();
     const skipIds = new Set<string>();
@@ -347,12 +368,14 @@ export async function runFirstRun(): Promise<{ action: "none" | "phase_a" | "pha
     return { action: "phase_b", result };
   }
   if (phaseB.status === "running" && Date.now() - new Date(phaseB.started_at).getTime() > 15 * 60_000) {
-    await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${phaseB.id}`;
     const result = await runPhaseB({ actor: "first-run" });
+    if (result.reason === "phase_b_running") return { action: "none" };
+    await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${phaseB.id}`;
     return { action: "phase_b", result };
   }
   const waitingOrUnblocked =
     phaseB.status === "waiting"
+    || (phaseB.status === "failed" && phaseB.reason === "interrupted")
     || (phaseB.status === "paused" && (
       (phaseB.reason === "item_cap" && settings.phase_b_max_items > Number(phaseB.progress.cap ?? settings.phase_b_max_items))
       || (phaseB.reason === "budget_exhausted" && ((await phaseBudgetAllowance()) ?? 0) > 0)
@@ -362,7 +385,9 @@ export async function runFirstRun(): Promise<{ action: "none" | "phase_a" | "pha
     if (!(await hasPendingEligiblePhaseBArticles(settings))) return { action: "none" };
     const result = await runPhaseB({ actor: "first-run" });
     if (result.reason === "phase_b_running") return { action: "none" };
-    await sql`UPDATE source_eval_runs SET status = 'superseded', finished_at = now() WHERE id = ${phaseB.id}`;
+    if (phaseB.status !== "failed") {
+      await sql`UPDATE source_eval_runs SET status = 'superseded', finished_at = now() WHERE id = ${phaseB.id}`;
+    }
     return { action: "phase_b", result };
   }
   return { action: "none" };
@@ -379,16 +404,14 @@ export async function phaseStatus() {
 }
 
 /** Record one deduplicated public-surface exposure per listed report (no reader identity, hidden categories excluded). */
-export async function recordPublicExposures(_now = new Date()): Promise<number> {
+export async function recordPublicExposures(now = new Date()): Promise<number> {
   const inserted = await sql<{ article_id: string }[]>`
     INSERT INTO source_eval_exposures (article_id, surface, bucket, source_id, domain, country, dimension)
     SELECT p.article_id, 'public', 'lifetime', p.source_id,
       coalesce(e.domain, ''), coalesce(e.country, ''), coalesce(e.dimension, '')
     FROM publications p
     LEFT JOIN source_eval_pack_entries e ON e.source_id = p.source_id
-    WHERE p.visibility = 'public' AND (p.eligible OR p.selected)
-      AND NOT (coalesce(p.category, '') = ANY (SELECT jsonb_array_elements_text(
-        coalesce((SELECT value FROM settings WHERE key = 'public_hidden_categories'), '[]'::jsonb))))
+    WHERE (${listedCondition(now)} OR ${selectedCondition(now)})
     ON CONFLICT (article_id, surface, bucket) DO NOTHING
     RETURNING article_id`;
   return inserted.length;
@@ -404,7 +427,7 @@ export async function ensureDailySample(now = new Date()): Promise<number> {
     const picks = await sql<{ article_id: string; source_id: string; country: string; dimension: string }[]>`
       SELECT p.article_id, p.source_id, e.country, e.dimension
       FROM publications p JOIN source_eval_pack_entries e ON e.source_id = p.source_id
-      WHERE p.visibility = 'public' AND p.eligible AND NOT p.selected AND e.domain = ${domain}
+      WHERE ${listedCondition(now)} AND NOT p.selected AND e.domain = ${domain}
         AND NOT EXISTS (SELECT 1 FROM source_eval_samples s WHERE s.day = ${day}::date AND s.domain = ${domain} AND s.article_id = p.article_id)
       ORDER BY p.timeline_at DESC LIMIT ${settings.sample_quota_per_domain}`;
     for (const pick of picks) {
@@ -504,17 +527,14 @@ export async function feedbackStats(): Promise<SliceStats[]> {
     source_id: string; domain: string; country: string; dimension: string;
     useful: number; useless: number; inaccurate: number; sample_count: number;
   }[]>`
-    SELECT f.source_id, x.domain, x.country, x.dimension,
+    SELECT f.source_id, f.domain, f.country, f.dimension,
       count(*) FILTER (WHERE f.verdict = 'useful')::int AS useful,
       count(*) FILTER (WHERE f.verdict = 'useless')::int AS useless,
       count(*) FILTER (WHERE f.verdict = 'inaccurate')::int AS inaccurate,
       count(*)::int AS sample_count
     FROM source_eval_feedback f
-    JOIN LATERAL (
-      SELECT e.domain, e.country, e.dimension FROM source_eval_exposures e
-      WHERE e.article_id = f.article_id ORDER BY e.recorded_at DESC, e.id DESC LIMIT 1
-    ) x ON true
-    GROUP BY f.source_id, x.domain, x.country, x.dimension`;
+    WHERE EXISTS (SELECT 1 FROM source_eval_exposures x WHERE x.article_id = f.article_id)
+    GROUP BY f.source_id, f.domain, f.country, f.dimension`;
   const map = new Map<string, SliceStats>();
   for (const row of exposures) {
     const key = `${row.domain}\u0000${row.country}\u0000${row.dimension}\u0000${row.source_id}`;

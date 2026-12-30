@@ -72,7 +72,7 @@ function safe<A>(tool: string, run: (args: A) => Promise<ReturnType<typeof ok> |
 }
 
 const category = z.enum(PUBLIC_API_CATEGORY_KEYS).optional().describe(`Optional category: ${PUBLIC_API_CATEGORY_KEYS.join(", ")}.`);
-const country = z.string().min(1).max(60).optional().describe("Optional country/region tag (for example 日本 or 德国).");
+const country = z.string().trim().min(1).max(60).optional().describe("Optional country/region tag (for example 日本 or 德国).");
 
 // Tool inputs are built once; each request's server instance registers the same schemas.
 const LATEST_INPUT = z.strictObject({

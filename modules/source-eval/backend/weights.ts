@@ -103,11 +103,10 @@ export async function computeWeights(now = Date.now()): Promise<{
     slices.set(key, agg);
   }
   for (const row of feedback) {
-    const exposure = latestExposureByArticle.get(row.article_id);
-    if (!exposure) continue;
-    const key = keyOf(exposure.domain, exposure.country, exposure.dimension, exposure.source_id);
+    if (!latestExposureByArticle.has(row.article_id)) continue;
+    const key = keyOf(row.domain, row.country, row.dimension, row.source_id);
     const agg = slices.get(key) ?? {
-      domain: exposure.domain, country: exposure.country, dimension: exposure.dimension, sourceId: exposure.source_id,
+      domain: row.domain, country: row.country, dimension: row.dimension, sourceId: row.source_id,
       exposures: 0, expWeighted: 0, pos: 0, neg: 0, useful: 0, useless: 0, inaccurate: 0, sampleCount: 0,
     };
     const weight = decay(row.updated_at, now, halfLifeDays);
@@ -183,6 +182,7 @@ export async function setWeightPaused(paused: boolean, actor: string) {
 export async function selectionAdjustment(input: { sourceId: string }) {
   const [entry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${input.sourceId}`;
   if (entry?.status === "deprecated") return { exclude: true, reason: "deprecated" };
+  if (entry?.status === "pending") return { exclude: true, reason: "pending" };
   const [state] = await sql<{ state: string; reason: string }[]>`SELECT state, reason FROM source_eval_states WHERE source_id = ${input.sourceId}`;
   if (state?.state === "quarantined") return { exclude: true, reason: `quarantined:${state.reason}` };
   const weights = await computeWeights();

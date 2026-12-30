@@ -299,6 +299,7 @@ export async function applyProbeOutcome(sourceId: string, result: ProbeResult, o
 export async function blockReason(sourceId: string): Promise<string | null> {
   const [entry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${sourceId}`;
   if (entry?.status === "deprecated") return "deprecated";
+  if (entry?.status === "pending") return "pending";
   const state = await getGuardState(sourceId);
   if (state.state === "quarantined") return `quarantined:${state.reason}`;
   if (state.state === "pending_review") return `pending_review:${state.reason}`;
@@ -341,7 +342,7 @@ export async function dueReprobes(): Promise<string[]> {
     LEFT JOIN source_eval_pack_entries e ON e.source_id = st.source_id
     WHERE st.state IN ('quarantined', 'pending_review')
       AND st.next_probe_at IS NOT NULL AND st.next_probe_at <= now()
-      AND coalesce(e.status, 'local') <> 'deprecated'
+      AND coalesce(e.status, 'local') NOT IN ('pending', 'deprecated')
     ORDER BY st.next_probe_at LIMIT 50`;
   const out: string[] = [];
   for (const row of rows) {

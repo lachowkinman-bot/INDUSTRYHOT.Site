@@ -238,8 +238,8 @@ function isPlaceholderHost(host: string): boolean {
 export function extractOutboundHosts(
   rows: Array<{ id: string; url?: string; body_text: string | null; body_html: string | null }>,
   minCitations = 2,
-): Map<string, { count: number; articles: string[] }> {
-  const counts = new Map<string, { count: number; articles: string[] }>();
+): Map<string, { count: number; articles: string[]; allArticles: string[] }> {
+  const counts = new Map<string, { count: number; articles: string[]; allArticles: string[] }>();
   for (const row of rows) {
     const text = `${row.body_text ?? ""} ${row.body_html ?? ""}`;
     const hosts = new Set<string>();
@@ -248,8 +248,9 @@ export function extractOutboundHosts(
       if (!isPlaceholderHost(host)) hosts.add(host);
     }
     for (const host of hosts) {
-      const entry = counts.get(host) ?? { count: 0, articles: [] };
+      const entry = counts.get(host) ?? { count: 0, articles: [], allArticles: [] };
       entry.count += 1;
+      if (!entry.allArticles.includes(row.id)) entry.allArticles.push(row.id);
       if (entry.articles.length < 3 && !entry.articles.includes(row.id)) entry.articles.push(row.id);
       counts.set(host, entry);
     }
@@ -273,10 +274,11 @@ export async function extractOutboundCandidates(limit = 10): Promise<{ found: nu
   for (const [host, info] of [...counts.entries()].filter(([, info]) => info.count >= 2).slice(0, limit)) {
     if (existingHosts.has(host)) continue;
     try {
+      const citingArticles = info.allArticles.length ? info.allArticles : info.articles;
       const [slice] = await sql<{ domain: string; country: string; dimension: string }[]>`
         SELECT e.domain, e.country, e.dimension, count(*)::int AS n
         FROM articles a JOIN source_eval_pack_entries e ON e.source_id = a.source_id
-        WHERE a.id = ANY(${info.articles}::text[]) AND e.domain <> ''
+        WHERE a.id = ANY(${citingArticles}::text[]) AND e.domain <> ''
         GROUP BY e.domain, e.country, e.dimension
         ORDER BY n DESC, e.domain, e.country, e.dimension LIMIT 1`;
       const candidate = await submitCandidateUrl({

@@ -24,7 +24,8 @@ export function registerFeeds(app: FastifyInstance) {
   }
   const countryOf = (req: FastifyRequest) => {
     const raw = (req.query as { country?: unknown } | undefined)?.country;
-    return typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 60) : null;
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return typeof value === "string" && value.trim() ? value.trim().slice(0, 60) : null;
   };
   const item = (kind: ItemFeedKind) => async (req: FastifyRequest, reply: FastifyReply) => {
     try {

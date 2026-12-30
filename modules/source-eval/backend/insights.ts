@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { getSettings, setSetting } from "./settings.ts";
 import { feedbackSummary } from "./weights.ts";
+import { sql, type Db } from "@aihot/backend/db";
 
 export interface InsightSlice {
   domain: string;
@@ -55,19 +56,20 @@ export async function exportInsightData() {
   };
 }
 
+const ImportSlice = z.object({
+  domain: z.string().max(120), country: z.string().max(120), sourceId: z.string().max(200),
+  exposures: z.number().int().min(0), sampleCount: z.number().int().min(0),
+  hitRate: z.number().min(0).max(1), falseRate: z.number().min(0).max(1),
+  factor: z.number().min(0).max(1), status: z.string().max(500),
+}).refine((slice) => slice.sampleCount <= slice.exposures, { message: "sampleCount must not exceed exposures" });
 const ImportSchema = z.object({
   version: z.literal(1),
-  slices: z.array(z.object({
-    domain: z.string().max(120), country: z.string().max(120), sourceId: z.string().max(200),
-    exposures: z.number().int().min(0), sampleCount: z.number().int().min(0),
-    hitRate: z.number().min(0).max(1), falseRate: z.number().min(0).max(1),
-    factor: z.number().min(0).max(1), status: z.string().max(500),
-  })).max(5000),
+  slices: z.array(ImportSlice).max(5000),
 });
 
-export async function importInsightData(input: unknown, actor: string) {
+export async function importInsightData(input: unknown, actor: string, db: Db = sql) {
   const parsed = ImportSchema.parse(input);
-  await setSetting("imported_summary", { ...parsed, importedBy: actor, importedAt: new Date().toISOString() });
+  await setSetting("imported_summary", { ...parsed, importedBy: actor, importedAt: new Date().toISOString() }, db);
   return { imported: parsed.slices.length };
 }
 

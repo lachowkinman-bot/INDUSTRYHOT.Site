@@ -219,10 +219,15 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
           continue;
         }
         if (!old) {
+          // A locally created source and its entry are never rehomed or overwritten by a pack reusing the id.
+          const [localEntry] = await tx<{ source_id: string }[]>`
+            SELECT source_id FROM source_eval_pack_entries WHERE source_id = ${source.id} AND pack_domain = 'local'`;
+          if (localEntry) continue;
           // A source moved to another domain/country pack in this release is an upgrade of its existing entry,
           // not a pre-existing local source to snapshot as overrides.
           const [moved] = await tx<PackEntryRow[]>`SELECT source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, conflicts, updated_at
-            FROM source_eval_pack_entries WHERE source_id = ${source.id} AND (pack_domain <> ${pack.domain} OR pack_country <> ${pack.country}) FOR UPDATE`;
+            FROM source_eval_pack_entries WHERE source_id = ${source.id} AND pack_domain <> 'local'
+              AND (pack_domain <> ${pack.domain} OR pack_country <> ${pack.country}) FOR UPDATE`;
           if (moved) {
             old = moved;
           } else {
@@ -245,11 +250,13 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
           }
         }
         const samePack = old.pack_domain === pack.domain && old.pack_country === pack.country;
-        if (samePack && old.pack_version === pack.version) continue;
+        if (samePack && old.pack_version === pack.version && old.status !== "deprecated") continue;
+        const readded = old.status === "deprecated";
         const overrides = await tx<{ field: string; value: unknown }[]>`SELECT field, value FROM source_eval_overrides WHERE source_id = ${source.id}`;
         const overrideMap = new Map(overrides.map((o) => [o.field, o.value]));
         const changedFields: Field[] = [];
-        const nextConflicts: Record<string, { base: unknown; local: unknown; incoming: unknown }> = {};
+        const removeOverrides: Field[] = [];
+        const mergedConflicts = { ...(old.conflicts ?? {}) };
         for (const field of PACK_FIELDS) {
           const beforeValue = packFieldValue(old.source, field);
           const afterValue = packFieldValue(source, field);
@@ -257,19 +264,36 @@ export async function syncPacks(packs: SourcePack[], actor = "pack-sync"): Promi
           const next = stableStringify(afterValue);
           if (prev === next) continue;
           if (overrideMap.has(field)) {
-            nextConflicts[field] = { base: beforeValue, local: overrideMap.get(field) ?? null, incoming: afterValue };
-            conflicts += 1;
-          } else changedFields.push(field);
+            const localValue = overrideMap.get(field) ?? null;
+            const localCmp = stableStringify(localValue);
+            if (localCmp === next || localCmp === prev) {
+              // Convergence (local already equals incoming) or revert-to-base: adopt incoming, drop the override.
+              changedFields.push(field);
+              removeOverrides.push(field);
+              delete mergedConflicts[field];
+            } else {
+              mergedConflicts[field] = { base: beforeValue, local: localValue, incoming: afterValue };
+              conflicts += 1;
+            }
+          } else {
+            changedFields.push(field);
+            delete mergedConflicts[field];
+          }
         }
-        if (changedFields.length) {
+        if (removeOverrides.length) {
+          await tx`DELETE FROM source_eval_overrides WHERE source_id = ${source.id} AND field = ANY(${removeOverrides}::text[])`;
+        }
+        if (readded) {
+          pending += 1;
+        } else if (changedFields.length) {
           await updateSourceFields(tx, source.id, changedFields, source);
           updated += 1;
           if (changedFields.some((field) => PUBLICATION_PACK_FIELDS.has(field))) {
             await queueRepublish(tx, source.id, actor);
           }
         }
-        const mergedConflicts = { ...(old.conflicts ?? {}), ...nextConflicts };
-        await tx`UPDATE source_eval_pack_entries SET pack_domain = ${pack.domain}, pack_country = ${pack.country},
+        await tx`UPDATE source_eval_pack_entries SET status = ${readded ? "pending" : old.status},
+          pack_domain = ${pack.domain}, pack_country = ${pack.country},
           domain = ${meta.domain}, country = ${meta.country}, dimension = ${meta.dimension},
           pack_version = ${pack.version}, source = ${tx.json(source as never)}, conflicts = ${tx.json(mergedConflicts as never)},
           updated_at = now() WHERE source_id = ${source.id}`;
