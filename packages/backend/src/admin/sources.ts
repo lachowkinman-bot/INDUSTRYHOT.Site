@@ -285,6 +285,7 @@ export async function createSource(input: unknown, actor: string): Promise<Befor
 }
 
 export async function fetchNow(id: string, actor: string) {
+  if (process.env.COLLECT_ENABLED !== "true") throw Object.assign(new Error("COLLECT_ENABLED=false：采集总闸关闭，不能手动抓取"), { statusCode: 409 });
   const [s] = await sql<{ id: string; kind: string; config: Record<string, unknown> }[]>`SELECT id, kind, config FROM sources WHERE id = ${id}`;
   if (!s) return null;
   const own = kindHooks(s.kind).find((h) => h.fetchNow)?.fetchNow;

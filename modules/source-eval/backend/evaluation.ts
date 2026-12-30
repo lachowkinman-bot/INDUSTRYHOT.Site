@@ -5,7 +5,7 @@ import { queueProcessing } from "@aihot/backend/jobs/content";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { MODELS } from "@aihot/backend/providers/llm";
 import { getSettings } from "./settings.ts";
-import { applyProbeOutcome, lockedTransition, type GuardState } from "./guard.ts";
+import { applyProbeOutcome, getGuardState, lockedTransition, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
 
 export interface SliceKey {
@@ -107,11 +107,19 @@ export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } =
       let metrics: ProbeMetrics = { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 };
       let probeError: string | null = null;
       if (audit.review) {
-        const changed = await lockedTransition(source.id, "pending_review", "audit_review", actor, { metrics }, {
-          last_probe_at: new Date(), next_probe_at: new Date(Date.now() + 7 * 86400_000),
-        });
-        state = changed.state;
-        reason = changed.reason;
+        const before = await getGuardState(source.id);
+        if (before.state === "quarantined" || before.state === "pending_review") {
+          // An audit note must not downgrade an already blocked source or shorten its recovery rule.
+          const changed = await lockedTransition(source.id, before.state, before.reason, actor, { metrics }, {});
+          state = changed.state;
+          reason = changed.reason;
+        } else {
+          const changed = await lockedTransition(source.id, "pending_review", "audit_review", actor, { metrics }, {
+            last_probe_at: new Date(), next_probe_at: new Date(Date.now() + 7 * 86400_000),
+          });
+          state = changed.state;
+          reason = changed.reason;
+        }
       } else {
         const result = await probeWithTimeout(row, settings.phase_a_timeout_ms);
         metrics = result.metrics;
@@ -170,12 +178,16 @@ export async function phaseBudgetAllowance(): Promise<number | null> {
              count(*) FILTER (WHERE started_at > now() - interval '1 hour')::int AS hour,
              count(*)::int AS day
       FROM receipt_attempts WHERE service = ${service} AND origin = 'live' AND started_at > now() - interval '1 day'`;
+    const [backlog] = await sql<{ queued: number }[]>`
+      SELECT count(*)::int AS queued FROM articles
+      WHERE processing_state = 'new' AND processing_queued_at IS NOT NULL AND processing_queued_at > now() - interval '1 day'`;
+    const reservedCalls = (backlog?.queued ?? 0) * 5;
     const remaining = Math.min(
       budget.per_minute === 0 ? 0 : budget.per_minute - used!.minute,
       budget.per_hour === 0 ? 0 : budget.per_hour - used!.hour,
       budget.per_day === 0 ? 0 : budget.per_day - used!.day,
     );
-    return Math.max(0, Math.floor(remaining / 5));
+    return Math.max(0, Math.floor((remaining - reservedCalls) / 5));
   } catch {
     // Fail closed: when the budget cannot be verified, allow no new paid work.
     return 0;

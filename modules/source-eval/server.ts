@@ -325,7 +325,10 @@ export const sourceEvalServer: ServerModule = {
       requireCollecting();
       return runPhaseA({ actor: admin.name });
     }));
-    app.post("/api/admin/source-eval/run/phase-b", adminRoute(async (_req, _reply, admin) => runPhaseB({ actor: admin.name })));
+    app.post("/api/admin/source-eval/run/phase-b", adminRoute(async (_req, _reply, admin) => {
+      requireCollecting();
+      return runPhaseB({ actor: admin.name });
+    }));
     app.post("/api/admin/source-eval/run/first-run", adminRoute(async () => {
       requireCollecting();
       return runFirstRun();
@@ -379,8 +382,9 @@ export const sourceEvalServer: ServerModule = {
 
     app.get("/api/admin/source-eval/weights", adminRoute(async () => feedbackSummary()));
     app.post("/api/admin/source-eval/weights/pause", adminRoute(async (req, _reply, admin) => {
-      const b = body<{ paused?: boolean }>(req);
-      const result = await setWeightPaused(!!b.paused, admin.name);
+      const b = body<{ paused?: unknown }>(req);
+      if (typeof b.paused !== "boolean") throw Object.assign(new Error("paused must be boolean"), { statusCode: 400 });
+      const result = await setWeightPaused(b.paused, admin.name);
       await audit(admin.name, "source-eval.weights.pause", "source-eval:weights", null, null, result);
       return result;
     }));
