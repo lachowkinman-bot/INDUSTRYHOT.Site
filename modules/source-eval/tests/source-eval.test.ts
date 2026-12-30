@@ -623,7 +623,7 @@ test("re-added pack sources become pending, local ids are not claimed, and merge
   const [kept] = await sql<{ name: string }[]>`SELECT name FROM sources WHERE id = ${base}`;
   assert.equal(kept!.name, "Old", "re-added source fields wait for explicit enable");
   assert.equal((await getGuardState(base)).state, "quarantined");
-  const enableResponse = await app.inject({ method: "POST", url: "/api/admin/source-eval/packs/enable", headers, payload: { sourceId: base } });
+  const enableResponse = await app.inject({ method: "POST", url: `/api/admin/source-eval/sources/${base}/action`, headers, payload: { action: "enable" } });
   assert.equal(enableResponse.statusCode, 200);
   const [enabled] = await sql<{ name: string; status: string; state: string }[]>`
     SELECT s.name, e.status, coalesce(st.state, 'normal') AS state

@@ -236,7 +236,7 @@ export const sourceEvalServer: ServerModule = {
         FROM budgets b ORDER BY b.service`;
       const [lastModelError] = await sql<{ service: string; model: string | null; error: string; started_at: Date }[]>`
         SELECT service, model, left(error, 200) AS error, started_at FROM receipt_attempts
-        WHERE origin = 'live' AND model IS NOT NULL AND model <> '' AND error IS NOT NULL AND btrim(error) <> ''
+        WHERE origin = 'live' AND model IS NOT NULL AND btrim(model) <> '' AND error IS NOT NULL AND btrim(error) <> ''
         ORDER BY started_at DESC LIMIT 1`;
       return {
         llmKeyConfigured: !!credential("models", "LLM_API_KEY"),
@@ -318,7 +318,7 @@ export const sourceEvalServer: ServerModule = {
         return result;
       }
       if (b.action === "enable") {
-        if (packEntry && !existing) {
+        if (packEntry && (packEntry.status !== "active" || !existing)) {
           const result = await enablePackSource(id, admin.name);
           await audit(admin.name, "source-eval.pack.enable", `source:${id}`, null, null, { sourceId: id });
           return result;
