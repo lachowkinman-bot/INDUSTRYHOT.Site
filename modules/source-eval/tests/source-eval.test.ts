@@ -18,7 +18,8 @@ import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detai
 import { itemAvailability } from "@aihot/backend/publication/availability";
 import { getSettings } from "../backend/settings.ts";
 import { importInsightData, buildInsightReport, exportInsightData } from "../backend/insights.ts";
-import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
+import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, reprobeCandidate, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
+import { fetchNow } from "@aihot/backend/admin/sources";
 import { setSetting } from "../backend/settings.ts";
 import { pointModels, stub } from "../../../tests/setup.ts";
 
@@ -445,6 +446,81 @@ test("LLM nomination uses the configured model, respects pause, and runs nominat
   } finally {
     await setSetting("model_calls_paused", false);
     await provider.close();
+    await feed.close();
+  }
+});
+
+test("Phase A audit keeps a quarantined source quarantined and does not shorten two-pass recovery", async () => {
+  const feed = await localRss(rssXml(2));
+  try {
+    const id = `test-audit-q-${T}`;
+    await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${id}, 'Audit Q', 'rss', ${sql.json({ feedUrl: feed.url } as never)}, 'T2', 'editorial', '2100-01-01')`;
+    await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+      VALUES (${id}, 'testdomain', 'AQ', 'testdomain', 'AQ', '', 'active', 'v1', ${sql.json({ id, name: 'Audit Q', kind: 'rss', config: { feedUrl: feed.url }, tier: 'T2', verification: { reachable: false, notes: "上轮不可验证" } } as never)}, now())`;
+    await sql`UPDATE sources SET enabled = false WHERE id <> ${id}`;
+    await manualOverride(id, "quarantined", "structural_failure", "tester");
+    await setSetting("phase_a_timeout_ms", 5000);
+    await runPhaseA({ actor: "test-audit" });
+    const after = await getGuardState(id);
+    assert.equal(after.state, "quarantined");
+    const probe = { ok: true, metrics: { httpStatus: 200, items: 2, undated: 0, duplicates: 0, selectorHits: 2, sampleTitles: [], ms: 1 } };
+    assert.equal((await applyProbeOutcome(id, probe, { actor: "test" })).state, "quarantined");
+    assert.equal((await applyProbeOutcome(id, probe, { actor: "test" })).state, "normal");
+  } finally {
+    await feed.close();
+  }
+});
+
+test("Phase B budget allowance reserves queued backlog across runs", async () => {
+  const sourceId = `test-backlog-${T}`;
+  await sql`UPDATE articles SET processing_state = 'analyzed', processing_queued_at = NULL WHERE processing_queued_at IS NOT NULL`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at) VALUES (${sourceId}, 'Backlog', 'rss', ${sql.json({ feedUrl: "https://backlog.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'testdomain', 'BK', 'testdomain', 'BK', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: 'rss', name: 'Backlog', config: {}, tier: 'T2' } as never)}, now())`;
+  for (let i = 0; i < 3; i += 1) await addArticle(sourceId, i);
+  const [saved] = await sql<{ per_minute: number; per_hour: number; per_day: number }[]>`SELECT per_minute, per_hour, per_day FROM budgets WHERE service = 'zhipu'`;
+  await sql`INSERT INTO budgets (service, per_minute, per_hour, per_day, note) VALUES ('zhipu', 1000, 1000, 10, 'test')
+    ON CONFLICT (service) DO UPDATE SET per_minute = 1000, per_hour = 1000, per_day = 10`;
+  await setSetting("phase_b_per_source", 3);
+  await setSetting("phase_b_max_items", 200);
+  await setSetting("model_calls_paused", false);
+  try {
+    const first = await runPhaseB({ actor: "test" });
+    assert.equal(first.queued, 2);
+    assert.equal(first.reason, "budget_exhausted");
+    const second = await runPhaseB({ actor: "test" });
+    assert.equal(second.queued, 0, "queued backlog must reserve the remaining budget allowance");
+    assert.equal(second.reason, "budget_exhausted");
+  } finally {
+    if (saved) await sql`UPDATE budgets SET per_minute = ${saved.per_minute}, per_hour = ${saved.per_hour}, per_day = ${saved.per_day} WHERE service = 'zhipu'`;
+    else await sql`DELETE FROM budgets WHERE service = 'zhipu'`;
+  }
+});
+
+test("manual fetch endpoints and weights pause reject valve/type violations", async () => {
+  const previous = process.env.COLLECT_ENABLED;
+  process.env.COLLECT_ENABLED = "false";
+  try {
+    const phaseB = await app.inject({ method: "POST", url: "/api/admin/source-eval/run/phase-b", headers });
+    assert.equal(phaseB.statusCode, 409);
+    await assert.rejects(() => fetchNow("any-source", "tester"), /COLLECT_ENABLED/);
+    const badPause = await app.inject({ method: "POST", url: "/api/admin/source-eval/weights/pause", headers, payload: { paused: "false" } });
+    assert.equal(badPause.statusCode, 400);
+  } finally {
+    if (previous === undefined) delete process.env.COLLECT_ENABLED;
+    else process.env.COLLECT_ENABLED = previous;
+  }
+});
+
+test("rejected candidates can be re-probed back to candidate cards", async () => {
+  const feed = await localRss(rssXml(2));
+  try {
+    const [row] = await sql<{ id: number }[]>`
+      INSERT INTO source_eval_candidates (url, kind, title, channel, status, evidence, probe, requires_key, updated_at)
+      VALUES (${feed.url}, 'rss', 'reprobe', 'url', 'rejected', ${sql.json({ config: { feedUrl: feed.url } } as never)}, '{}'::jsonb, false, now()) RETURNING id`;
+    const updated = await reprobeCandidate(row!.id, "tester");
+    assert.equal(updated.status, "candidate");
+  } finally {
     await feed.close();
   }
 });

@@ -202,6 +202,24 @@ export async function phaseBudgetExhausted(): Promise<boolean> {
 
 export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBResult> {
   const settings = await getSettings();
+  const staleBefore = new Date(Date.now() - 15 * 60_000).toISOString();
+  const lock = await sql<{ key: string }[]>`
+    INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('phase_b_lock', ${sql.json({ at: new Date().toISOString() } as never)}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+    WHERE coalesce((source_eval_settings.value->>'at')::timestamptz, now() - interval '1 day') < ${staleBefore}::timestamptz
+    RETURNING key`;
+  if (!lock.length) {
+    const [latest] = await sql<{ id: number }[]>`SELECT id FROM source_eval_runs WHERE kind = 'phase_b' ORDER BY id DESC LIMIT 1`;
+    return { runId: latest?.id ?? 0, status: "paused", reason: "phase_b_running", eligible: 0, selected: 0, queued: 0, cap: settings.phase_b_max_items };
+  }
+  try {
+    return await runPhaseBUnlocked(opts, settings);
+  } finally {
+    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_b_lock'`;
+  }
+}
+
+async function runPhaseBUnlocked(opts: { actor?: string }, settings: Awaited<ReturnType<typeof getSettings>>): Promise<PhaseBResult> {
   const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_b', 'running', '{}'::jsonb) RETURNING id`;
   const runId = run!.id;
   if (settings.model_calls_paused || !config.modelCallsEnabled) {

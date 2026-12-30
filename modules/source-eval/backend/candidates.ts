@@ -85,8 +85,8 @@ export async function submitCandidateUrl(input: unknown, actor = "admin"): Promi
   if (existingUrls.has(identity)) {
     throw Object.assign(new Error("候选与已有信源重复"), { statusCode: 400 });
   }
-  const existingCandidates = await sql<{ id: number; url: string }[]>`SELECT id, url FROM source_eval_candidates`;
-  if (existingCandidates.some((row) => normalizedIdentity(row.url) === identity)) {
+  const existingCandidates = await sql<{ id: number; url: string; status: string }[]>`SELECT id, url, status FROM source_eval_candidates`;
+  if (existingCandidates.some((row) => normalizedIdentity(row.url) === identity && row.status !== "rejected")) {
     throw Object.assign(new Error("候选已存在"), { statusCode: 400 });
   }
   let kind = parsed.kind;
@@ -148,6 +148,22 @@ export async function enableCandidate(id: number, actor: string): Promise<Candid
   const [updated] = await sql<CandidateRow[]>`SELECT id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at
     FROM source_eval_candidates WHERE id = ${id}`;
   await audit(actor, "source-eval.candidate.enable", `candidate:${id}`, null, null, { sourceId });
+  return updated!;
+}
+
+/** Re-probe a rejected candidate after fixing the remote site or URL; still requires manual enable. */
+export async function reprobeCandidate(id: number, actor: string): Promise<CandidateRow> {
+  const [row] = await sql<CandidateRow[]>`SELECT id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at
+    FROM source_eval_candidates WHERE id = ${id}`;
+  if (!row) throw Object.assign(new Error("candidate not found"), { statusCode: 404 });
+  const probe = await probeWithTimeout(fakeRow(row.kind, row.url, row.evidence), (await getSettings()).phase_a_timeout_ms);
+  const ok = probe.ok && !needsExtraKey(row.kind, row.url);
+  const probeJson = { ok: probe.ok, error: probe.error ?? null, metrics: probe.metrics } as Record<string, unknown>;
+  const [updated] = await sql<CandidateRow[]>`
+    UPDATE source_eval_candidates SET status = ${ok ? "candidate" : "rejected"}, probe = ${sql.json(probeJson as never)}, updated_at = now()
+    WHERE id = ${id}
+    RETURNING id, url, kind, title, channel, status, evidence, probe, domain, country, dimension, requires_key, source_id, created_at, updated_at`;
+  await audit(actor, "source-eval.candidate.reprobe", `candidate:${id}`, null, null, { status: updated!.status });
   return updated!;
 }
 

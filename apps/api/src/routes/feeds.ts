@@ -22,9 +22,13 @@ export function registerFeeds(app: FastifyInstance) {
   for (const url of ["/feed.xml", "/feed/full.xml", "/feed/all.xml", "/feed/daily.xml", "/feed/weekly.xml", "/feed/monthly.xml", "/feed/category/:file", "/feed/full/category/:file"]) {
     app.options(url, async (_req, reply) => reply.code(204).header("Allow", "GET, HEAD, OPTIONS").send());
   }
+  const countryOf = (req: FastifyRequest) => {
+    const raw = (req.query as { country?: unknown } | undefined)?.country;
+    return typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 60) : null;
+  };
   const item = (kind: ItemFeedKind) => async (req: FastifyRequest, reply: FastifyReply) => {
     try {
-      return await sendFeed(req, reply, await itemFeed(kind, null, { notice: noticeFor(req) }), feedCacheControl(kind));
+      return await sendFeed(req, reply, await itemFeed(kind, null, { notice: noticeFor(req), country: countryOf(req) }), feedCacheControl(kind));
     } catch (error) {
       req.log.error({ err: error }, "feed error");
       return feedError(reply);
@@ -50,7 +54,7 @@ export function registerFeeds(app: FastifyInstance) {
       if (!file.endsWith(".xml") || !isFeedCategory(slug)) return reply.code(404).type("text/plain; charset=utf-8").send("Not found");
       const kind = full ? "selected-full" : "selected";
       try {
-        return await sendFeed(req, reply, await itemFeed(kind, slug, { notice: noticeFor(req) }), feedCacheControl(kind));
+        return await sendFeed(req, reply, await itemFeed(kind, slug, { notice: noticeFor(req), country: countryOf(req) }), feedCacheControl(kind));
       } catch (error) {
         req.log.error({ err: error }, "feed error");
         return feedError(reply);

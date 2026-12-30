@@ -11,7 +11,7 @@ interface PageData {
   status: Row;
   sources: { rows: Row[]; total: number };
   coverage: { domains: Row[]; gaps: Row[]; candidates: number };
-  feedback: { rows: Row[]; stats: Row[] };
+  feedback: { rows: Row[]; stats: Row[]; trend?: Row[] };
   sampling: { rows: Row[] };
   weights: { paused: boolean; minSample: number; halfLifeDays: number; slices: Row[] };
   insights: Row;
@@ -30,7 +30,7 @@ export async function loader({ request }: LoaderArgs) {
     adminGet<Row>(request, "/api/admin/source-eval/status"),
     adminGet<{ rows: Row[]; total: number }>(request, `/api/admin/source-eval/sources${sourceQuery.size ? `?${sourceQuery}` : ""}`),
     adminGet<{ domains: Row[]; gaps: Row[]; candidates: number }>(request, "/api/admin/source-eval/coverage"),
-    adminGet<{ rows: Row[]; stats: Row[] }>(request, "/api/admin/source-eval/feedback"),
+    adminGet<{ rows: Row[]; stats: Row[]; trend?: Row[] }>(request, "/api/admin/source-eval/feedback"),
     adminGet<{ rows: Row[] }>(request, "/api/admin/source-eval/sampling"),
     adminGet<{ paused: boolean; minSample: number; halfLifeDays: number; slices: Row[] }>(request, "/api/admin/source-eval/weights"),
     adminGet<Row>(request, "/api/admin/source-eval/insights"),
@@ -82,6 +82,7 @@ export default function SourceEvalAdmin() {
           <div>四态：正常 {guards.normal ?? 0} ｜ 降级 {guards.degraded ?? 0} ｜ 隔离 {guards.quarantined ?? 0} ｜ 待复核 {guards.pending_review ?? 0}</div>
           <div>包：待启用 {data.status.pack?.pending ?? 0} ｜ 已弃用 {data.status.pack?.deprecated ?? 0} ｜ 同步错误：{settings.sync_error ? String(settings.sync_error) : "无"}</div>
           <div>预算：{(data.status.budgets as Row[]).map((b) => `${b.service} ${b.used_day}/${b.per_day}`).join(" ｜ ") || "无"}</div>
+          <div>最近模型错误：{data.status.lastModelError ? `${String(data.status.lastModelError.service)} ${String(data.status.lastModelError.started_at ?? "")} ${String(data.status.lastModelError.error)}` : "无"}</div>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
           <button disabled={pending !== null} className="rounded border px-3 py-1" onClick={() => run("POST", "/api/admin/source-eval/run/phase-a", undefined, { success: "Phase A 已运行" })}>运行 Phase A</button>
@@ -141,7 +142,13 @@ export default function SourceEvalAdmin() {
             <tbody>
               {data.sources.rows.slice(0, 250).map((row) => (
                 <tr key={row.id} className="border-t border-line align-top">
-                  <td><div className="font-medium">{row.name}</div><div>{row.id} · {row.kind} · {row.tier} · {row.enabled ? "启用" : "停用"}</div></td>
+                  <td>
+                    <div className="font-medium">{row.name}</div>
+                    <div>{row.id} · {row.kind} · {row.tier} · {row.enabled ? "启用" : "停用"}</div>
+                    {Array.isArray(row.recentItems) && row.recentItems.length > 0 && (
+                      <div className="text-ink-4">最近：{row.recentItems.map((item: Row) => item.title).join(" ｜ ").slice(0, 160)}</div>
+                    )}
+                  </td>
                   <td>{row.domain || "-"} / {row.country || "-"} / {row.dimension || "-"}</td>
                   <td>{row.packStatus}{row.packVersion ? ` ${row.packVersion}` : ""}</td>
                   <td>{row.state}<div>{row.stateReason}</div></td>
@@ -201,6 +208,12 @@ export default function SourceEvalAdmin() {
             </div>
           ))}
           {!data.sampling.rows.length && <div>今日暂无抽查条目（可先生成或等待公开内容）。</div>}
+        </div>
+        <div className="mt-3 text-[12.5px]">
+          <div className="font-medium">近 14 天反馈趋势</div>
+          {(data.feedback.trend ?? []).length ? (data.feedback.trend ?? []).map((day: Row) => (
+            <span key={day.day} className="mr-2">{day.day}: {day.n} 条（有用 {day.useful}）</span>
+          )) : <span>暂无反馈</span>}
         </div>
         <div className="mt-3 text-[12.5px]">
           <div className="font-medium">失实复核</div>
@@ -276,6 +289,9 @@ export default function SourceEvalAdmin() {
                   <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/candidates/${row.id}/enable`, undefined, { success: "候选已启用" })}>启用</button>
                   <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/candidates/${row.id}/reject`, { reason: "manual" }, { success: "候选已拒绝" })}>拒绝</button>
                 </>
+              )}
+              {row.status === "rejected" && (
+                <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/candidates/${row.id}/reprobe`, undefined, { success: "已重新探测" })}>重新探测</button>
               )}
             </div>
           ))}

@@ -11,7 +11,7 @@ import { blockReason, dueReprobes, guardStatesFor, manualOverride, recordFetchOu
 import { deleteFeedback, ensureDailySample, feedbackStats, listFeedback, listSampling, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runFirstRun, runPhaseA, runPhaseB, setFeedback } from "./backend/evaluation.ts";
 import { feedbackSummary, selectionAdjustment, setWeightPaused } from "./backend/weights.ts";
 import { buildInsightReport, exportInsightData, importInsightData, importedSummary } from "./backend/insights.ts";
-import { enableCandidate, extractOutboundCandidates, listCandidates, listSearchProviders, llmNominateCandidates, rejectCandidate, searchProviderCandidates, submitCandidateUrl } from "./backend/candidates.ts";
+import { enableCandidate, extractOutboundCandidates, listCandidates, listSearchProviders, llmNominateCandidates, rejectCandidate, reprobeCandidate, searchProviderCandidates, submitCandidateUrl } from "./backend/candidates.ts";
 import { loadSourceRow, probeSource } from "./backend/probe.ts";
 
 const NON_USER_SETTINGS = new Set(["imported_summary", "sync_error"]);
@@ -73,7 +73,7 @@ function intParam(req: Parameters<typeof param>[0], name = "id"): number {
 }
 
 async function sourceRows(filters: Record<string, string | undefined>) {
-  const [sources, entries, states, diagnoses, stats] = await Promise.all([
+  const [sources, entries, states, diagnoses, stats, recentItems] = await Promise.all([
     sql<{ id: string; name: string; kind: string; config: Record<string, unknown>; tier: string; participation_mode: string; interval_minutes: number; enabled: boolean; health: string; fail_count: number; last_ok_at: Date | null; last_error: string | null }[]>`
       SELECT id, name, kind, config, tier, participation_mode, interval_minutes, enabled, health, fail_count, last_ok_at, last_error FROM sources ORDER BY id`,
     listPackEntries(),
@@ -81,7 +81,18 @@ async function sourceRows(filters: Record<string, string | undefined>) {
     sql<{ source_id: string; run_id: number | null; state: string; reason: string; metrics: Record<string, unknown>; checked_at: Date }[]>`
       SELECT source_id, run_id, state, reason, metrics, checked_at FROM source_eval_diagnoses`,
     feedbackStats(),
+    sql<{ source_id: string; title: string; timeline_at: Date }[]>`
+      SELECT source_id, title, timeline_at FROM (
+        SELECT source_id, title, timeline_at, row_number() OVER (PARTITION BY source_id ORDER BY timeline_at DESC, article_id DESC) AS rn
+        FROM publications
+      ) recent WHERE rn <= 3`,
   ]);
+  const recentBySource = new Map<string, Array<{ title: string; timelineAt: Date }>>();
+  for (const item of recentItems) {
+    const list = recentBySource.get(item.source_id) ?? [];
+    list.push({ title: item.title, timelineAt: item.timeline_at });
+    recentBySource.set(item.source_id, list);
+  }
   const entryMap = new Map(entries.map((entry) => [entry.source_id, entry]));
   const stateMap = new Map(states.map((state) => [state.source_id, state]));
   const diagMap = new Map(diagnoses.map((diag) => [diag.source_id, diag]));
@@ -121,6 +132,7 @@ async function sourceRows(filters: Record<string, string | undefined>) {
       lastProbeAt: state?.last_probe_at ?? null,
       diagnosis: diag ?? null,
       stats: stat ?? null,
+      recentItems: recentBySource.get(id) ?? [],
     };
     if (filters.q && !`${row.id} ${row.name}`.toLowerCase().includes(filters.q.toLowerCase())) continue;
     if (filters.domain && row.domain !== filters.domain) continue;
@@ -217,6 +229,9 @@ export const sourceEvalServer: ServerModule = {
         SELECT b.service, b.per_minute, b.per_hour, b.per_day,
           (SELECT count(*)::int FROM receipt_attempts a WHERE a.service = b.service AND a.origin = 'live' AND a.started_at > now() - interval '1 day') AS used_day
         FROM budgets b ORDER BY b.service`;
+      const [lastModelError] = await sql<{ service: string; model: string | null; error: string; started_at: Date }[]>`
+        SELECT service, model, left(error, 200) AS error, started_at FROM receipt_attempts
+        WHERE error IS NOT NULL AND error <> '' ORDER BY started_at DESC LIMIT 1`;
       return {
         llmKeyConfigured: !!credential("models", "LLM_API_KEY"),
         modelCallsEnabled: config.modelCallsEnabled,
@@ -225,6 +240,7 @@ export const sourceEvalServer: ServerModule = {
         guards: counts,
         pack: { pending: pending[0]?.n ?? 0, deprecated: deprecated[0]?.n ?? 0 },
         budgets,
+        lastModelError: lastModelError ?? null,
       };
     }));
 
@@ -357,7 +373,14 @@ export const sourceEvalServer: ServerModule = {
       return result;
     }));
 
-    app.get("/api/admin/source-eval/feedback", adminRoute(async () => ({ rows: await listFeedback(), stats: await feedbackStats() })));
+    app.get("/api/admin/source-eval/feedback", adminRoute(async () => {
+      const trend = await sql<{ day: string; n: number; useful: number }[]>`
+        SELECT to_char(updated_at::date, 'YYYY-MM-DD') AS day, count(*)::int AS n,
+               count(*) FILTER (WHERE verdict = 'useful')::int AS useful
+        FROM source_eval_feedback WHERE updated_at > now() - interval '14 days'
+        GROUP BY 1 ORDER BY 1`;
+      return { rows: await listFeedback(), stats: await feedbackStats(), trend };
+    }));
     app.post("/api/admin/source-eval/feedback", adminRoute(async (req, _reply, admin) => {
       const b = body<{ articleId?: string; verdict?: "useful" | "useless" | "inaccurate"; note?: string }>(req);
       if (!b.articleId || !b.verdict) throw Object.assign(new Error("articleId and verdict are required"), { statusCode: 400 });
@@ -406,6 +429,12 @@ export const sourceEvalServer: ServerModule = {
     app.post("/api/admin/source-eval/candidates/:id/reject", adminRoute(async (req, _reply, admin) => {
       const b = body<{ reason?: string }>(req);
       return rejectCandidate(intParam(req), b.reason ?? "rejected", admin.name);
+    }));
+    app.post("/api/admin/source-eval/candidates/:id/reprobe", adminRoute(async (req, _reply, admin) => {
+      requireCollecting();
+      const result = await reprobeCandidate(intParam(req), admin.name);
+      await audit(admin.name, "source-eval.candidate.reprobe", `candidate:${result.id}`, null, null, { status: result.status });
+      return result;
     }));
     app.post("/api/admin/source-eval/candidates/extract", adminRoute(async () => {
       requireCollecting();

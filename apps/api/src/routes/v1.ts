@@ -17,7 +17,7 @@ type Handler = (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>;
 const op = (queryKeys: readonly string[], cacheControl: string) => ({ queryKeys, cacheControl });
 
 export const V1_OPERATIONS = {
-  items: op(["mode", "category", "window", "by", "q", "limit", "cursor"], "public, max-age=60, s-maxage=60, must-revalidate"),
+  items: op(["mode", "category", "window", "by", "q", "limit", "cursor", "country"], "public, max-age=60, s-maxage=60, must-revalidate"),
   hotTopics: op([], "public, max-age=60, s-maxage=60, must-revalidate"),
   storyByPublicId: op([], "public, max-age=60, s-maxage=60, must-revalidate"),
   dailies: op(["limit"], "public, max-age=60, s-maxage=60, must-revalidate"),
@@ -98,7 +98,8 @@ export function registerV1(app: FastifyInstance) {
     }
     const limit = intParam(q.limit, "limit", 1, 100, 50);
     if (q.cursor !== undefined && q.cursor.length === 0) throw new InvalidCursorError("empty cursor");
-    const body = await v1Items({ mode, window, by, category, q: search, limit, cursor: q.cursor ?? null });
+    const country = q.country?.trim() ? q.country.trim().slice(0, 60) : null;
+    const body = await v1Items({ mode, window, by, category, q: search, limit, cursor: q.cursor ?? null, country });
     return sendV1(req, reply, body, { etagPrefix: "v1-items", cacheControl: V1_OPERATIONS.items.cacheControl });
   }));
 
