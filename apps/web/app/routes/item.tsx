@@ -520,9 +520,9 @@ function ItemView({ item }: { item: SiteItemDetail }) {
           </div>
           {!isX && <h1 data-page-title="" className="text-[26px] font-bold leading-[1.38] tracking-[-0.01em] text-ink lg:text-[32px] lg:leading-[1.34] xl:text-[36px] xl:leading-[1.3]">{item.title}</h1>}
           {!isX && item.originalTitle && <p className="mt-2.5 text-[14px] leading-relaxed text-ink-4">{item.originalTitle}</p>}
-          {((!item.sameEvent && (!item.group || item.group.reportCount <= 1)) || item.source.firstParty === false) && (
+          {((!item.sameEvent && (!item.group || item.group.additionalSourceCount === 0)) || item.source.firstParty === false) && (
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              {!item.sameEvent && (!item.group || item.group.reportCount <= 1) && (
+              {!item.sameEvent && (!item.group || item.group.additionalSourceCount === 0) && (
                 <span className="rounded-full bg-bg-sunk px-1.5 py-0.5 text-[11px] text-ink-4" title="当前仅有单一来源报道">单一来源</span>
               )}
               {item.source.firstParty === false && (
