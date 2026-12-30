@@ -72,18 +72,21 @@ function safe<A>(tool: string, run: (args: A) => Promise<ReturnType<typeof ok> |
 }
 
 const category = z.enum(PUBLIC_API_CATEGORY_KEYS).optional().describe(`Optional category: ${PUBLIC_API_CATEGORY_KEYS.join(", ")}.`);
+const country = z.string().min(1).max(60).optional().describe("Optional country/region tag (for example 日本 or 德国).");
 
 // Tool inputs are built once; each request's server instance registers the same schemas.
 const LATEST_INPUT = z.strictObject({
   window: z.enum(["24h", "7d"]).default("24h").describe("Time window. Use 24h for a current briefing and 7d for a weekly view."),
   mode: z.enum(["selected", "all"]).default("selected").describe("selected returns editorial picks; all returns every public item."),
   category,
+  country,
   limit: z.number().int().min(1).max(30).default(10).describe("Maximum number of results, from 1 to 30."),
 });
 const SEARCH_INPUT = z.strictObject({
   q: z.string().min(2).max(200).describe("Search query, 2 to 200 characters."),
   window: z.enum(["24h", "7d"]).default("7d").describe("Search window. Defaults to the latest 7 days."),
   category,
+  country,
   limit: z.number().int().min(1).max(30).default(10).describe("Maximum number of results, from 1 to 30."),
 });
 const HOT_INPUT = z.strictObject({
@@ -135,7 +138,7 @@ function registerTools(server: McpServer, say: typeof ok) {
       annotations: ANNOTATIONS,
     },
     safe(T.latest, async (args) => {
-      const query = { mode: args.mode, window: args.window, by: "timeline", category: args.category ?? null, q: null, limit: args.limit, cursor: null } as const;
+      const query = { mode: args.mode, window: args.window, by: "timeline", category: args.category ?? null, q: null, limit: args.limit, cursor: null, country: args.country ?? null } as const;
       const res = await recent(`items:${JSON.stringify(query)}`, () => v1Items(query));
       return say(latestAnswer(res, { window: args.window, mode: args.mode, category: args.category ?? null, limit: args.limit }), { schemaVersion: 1, query: res.query, items: res.items });
     }),
@@ -151,7 +154,10 @@ function registerTools(server: McpServer, say: typeof ok) {
     safe(T.search, async (args) => {
       const q = args.q.trim();
       if ([...q].length < 2) return fail("invalid_request", "搜索词需要 2 到 200 个字符。");
-      const found = await searchItems(q, args.window, args.category ?? null, args.limit, (query) => recent(`items:${JSON.stringify(query)}`, () => v1Items(query)));
+      const found = await searchItems(q, args.window, args.category ?? null, args.limit, (query) => {
+        const withCountry = { ...query, country: args.country ?? null };
+        return recent(`items:${JSON.stringify(withCountry)}`, () => v1Items(withCountry));
+      });
       return say(searchAnswer(found, { q, window: args.window, category: args.category ?? null }), { schemaVersion: 1, query: found.res.query, items: found.res.items });
     }),
   );

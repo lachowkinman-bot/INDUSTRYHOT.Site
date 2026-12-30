@@ -55,8 +55,9 @@ function validateSettingsPayload(payload: Record<string, unknown>): void {
       continue;
     }
     if (key === "domain_auto_run") {
-      if (!value || typeof value !== "object" || Array.isArray(value) || !Object.values(value as Record<string, unknown>).every((item) => typeof item === "boolean")) {
-        badSetting("domain_auto_run must map domain keys to booleans");
+      if (!value || typeof value !== "object" || Array.isArray(value)
+        || !Object.entries(value as Record<string, unknown>).every(([domain, item]) => CATEGORY_SET.has(domain) && typeof item === "boolean")) {
+        badSetting("domain_auto_run must map category/domain keys to booleans");
       }
     }
   }
@@ -69,7 +70,9 @@ function requireCollecting(): void {
 function intParam(req: Parameters<typeof param>[0], name = "id"): number {
   const raw = param(req, name);
   if (!/^\d+$/.test(raw)) throw Object.assign(new Error("invalid integer id"), { statusCode: 400 });
-  return Number(raw);
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed)) throw Object.assign(new Error("invalid integer id"), { statusCode: 400 });
+  return parsed;
 }
 
 async function sourceRows(filters: Record<string, string | undefined>) {
@@ -108,6 +111,7 @@ async function sourceRows(filters: Record<string, string | undefined>) {
     const stat = statMap.get(id);
     const row = {
       id,
+      inSources: !!source,
       name: source?.name ?? entry?.source.name ?? id,
       kind: source?.kind ?? entry?.source.kind ?? "",
       enabled: source?.enabled ?? false,
@@ -231,7 +235,8 @@ export const sourceEvalServer: ServerModule = {
         FROM budgets b ORDER BY b.service`;
       const [lastModelError] = await sql<{ service: string; model: string | null; error: string; started_at: Date }[]>`
         SELECT service, model, left(error, 200) AS error, started_at FROM receipt_attempts
-        WHERE error IS NOT NULL AND error <> '' ORDER BY started_at DESC LIMIT 1`;
+        WHERE origin = 'live' AND model IS NOT NULL AND error IS NOT NULL AND error <> ''
+        ORDER BY started_at DESC LIMIT 1`;
       return {
         llmKeyConfigured: !!credential("models", "LLM_API_KEY"),
         modelCallsEnabled: config.modelCallsEnabled,
@@ -245,7 +250,8 @@ export const sourceEvalServer: ServerModule = {
     }));
 
     app.get("/api/admin/source-eval/coverage", adminRoute(async () => {
-      const entries = (await listPackEntries()).filter((entry) => entry.status === "active");
+      const allEntries = await listPackEntries();
+      const entries = allEntries.filter((entry) => entry.status === "active");
       const byDomain = new Map<string, { domain: string; sources: number; countries: Set<string>; dimensions: Set<string> }>();
       const byCountry = new Map<string, { domain: string; country: string; sources: number }>();
       for (const entry of entries) {
@@ -255,12 +261,14 @@ export const sourceEvalServer: ServerModule = {
         if (entry.country) bucket.countries.add(entry.country);
         if (entry.dimension) bucket.dimensions.add(entry.dimension);
         byDomain.set(domain, bucket);
-        if (entry.country) {
-          const key = `${domain}\u0000${entry.country}`;
-          const row = byCountry.get(key) ?? { domain, country: entry.country, sources: 0 };
-          row.sources += 1;
-          byCountry.set(key, row);
-        }
+      }
+      for (const entry of allEntries) {
+        if (!entry.domain) continue;
+        const country = entry.country ?? "";
+        const key = `${entry.domain}\u0000${country}`;
+        const row = byCountry.get(key) ?? { domain: entry.domain, country, sources: 0 };
+        if (entry.status === "active") row.sources += 1;
+        byCountry.set(key, row);
       }
       const gaps = [...byCountry.values()].filter((row) => row.sources <= 1).sort((a, b) => a.domain.localeCompare(b.domain) || a.country.localeCompare(b.country));
       const candidateCount = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_candidates WHERE status = 'candidate' AND NOT requires_key`;
@@ -292,6 +300,9 @@ export const sourceEvalServer: ServerModule = {
       const [existing] = await sql<{ id: string }[]>`SELECT id FROM sources WHERE id = ${id}`;
       const [packEntry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${id}`;
       if (!existing && !packEntry) throw Object.assign(new Error("source not found"), { statusCode: 404 });
+      if (!existing && b.action !== "enable") {
+        throw Object.assign(new Error("该来源尚未安装（待启用或已弃用），请先启用"), { statusCode: 409 });
+      }
       if (b.action === "reprobe") {
         requireCollecting();
         const result = await reprobeSource(id, admin.name);
@@ -339,11 +350,15 @@ export const sourceEvalServer: ServerModule = {
 
     app.post("/api/admin/source-eval/run/phase-a", adminRoute(async (_req, _reply, admin) => {
       requireCollecting();
-      return runPhaseA({ actor: admin.name });
+      const result = await runPhaseA({ actor: admin.name });
+      await audit(admin.name, "source-eval.run.phase_a", "source-eval:phase-a", null, null, { runId: result.runId, total: result.total });
+      return result;
     }));
     app.post("/api/admin/source-eval/run/phase-b", adminRoute(async (_req, _reply, admin) => {
       requireCollecting();
-      return runPhaseB({ actor: admin.name });
+      const result = await runPhaseB({ actor: admin.name });
+      await audit(admin.name, "source-eval.run.phase_b", "source-eval:phase-b", null, null, { runId: result.runId, queued: result.queued });
+      return result;
     }));
     app.post("/api/admin/source-eval/run/first-run", adminRoute(async () => {
       requireCollecting();
@@ -359,26 +374,29 @@ export const sourceEvalServer: ServerModule = {
       return result;
     }));
     app.post("/api/admin/source-eval/packs/resolve", adminRoute(async (req, _reply, admin) => {
-      const b = body<{ sourceId?: string; field?: string; choice?: "local" | "pack" }>(req);
-      if (!b.sourceId || !b.field || !b.choice) throw Object.assign(new Error("sourceId, field and choice are required"), { statusCode: 400 });
+      const b = body<{ sourceId?: unknown; field?: unknown; choice?: unknown }>(req);
+      if (typeof b.sourceId !== "string" || !b.sourceId || typeof b.field !== "string" || !b.field
+        || (b.choice !== "local" && b.choice !== "pack")) {
+        throw Object.assign(new Error("sourceId, field and choice (local|pack) are required"), { statusCode: 400 });
+      }
       const result = await resolveConflict(b.sourceId, b.field, b.choice, admin.name);
       await audit(admin.name, "source-eval.pack.resolve", `source:${b.sourceId}`, null, null, { field: b.field, choice: b.choice });
       return result;
     }));
     app.post("/api/admin/source-eval/packs/enable", adminRoute(async (req, _reply, admin) => {
-      const b = body<{ sourceId?: string }>(req);
-      if (!b.sourceId) throw Object.assign(new Error("sourceId is required"), { statusCode: 400 });
+      const b = body<{ sourceId?: unknown }>(req);
+      if (typeof b.sourceId !== "string" || !b.sourceId) throw Object.assign(new Error("sourceId is required"), { statusCode: 400 });
       const result = await enablePackSource(b.sourceId, admin.name);
       await audit(admin.name, "source-eval.pack.enable", `source:${b.sourceId}`, null, null, { sourceId: b.sourceId });
       return result;
     }));
 
     app.get("/api/admin/source-eval/feedback", adminRoute(async () => {
-      const trend = await sql<{ day: string; n: number; useful: number }[]>`
-        SELECT to_char(updated_at::date, 'YYYY-MM-DD') AS day, count(*)::int AS n,
-               count(*) FILTER (WHERE verdict = 'useful')::int AS useful
+      const trend = await sql<{ day: string; domain: string; country: string; n: number; useful: number }[]>`
+        SELECT to_char(updated_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS day, domain, country,
+               count(*)::int AS n, count(*) FILTER (WHERE verdict = 'useful')::int AS useful
         FROM source_eval_feedback WHERE updated_at > now() - interval '14 days'
-        GROUP BY 1 ORDER BY 1`;
+        GROUP BY 1, domain, country ORDER BY 1, domain, country`;
       return { rows: await listFeedback(), stats: await feedbackStats(), trend };
     }));
     app.post("/api/admin/source-eval/feedback", adminRoute(async (req, _reply, admin) => {
@@ -416,7 +434,9 @@ export const sourceEvalServer: ServerModule = {
     app.get("/api/admin/source-eval/insights/export", adminRoute(async () => exportInsightData()));
     app.post("/api/admin/source-eval/insights/import", adminRoute(async (req, _reply, admin) => {
       const b = body<{ data?: unknown }>(req);
-      return importInsightData(b.data ?? b, admin.name);
+      const result = await importInsightData(b.data ?? b, admin.name);
+      await audit(admin.name, "source-eval.insights.import", "source-eval:insights", null, null, { imported: result.imported });
+      return result;
     }));
     app.get("/api/admin/source-eval/insights/imported", adminRoute(async () => ({ summary: await importedSummary() })));
 
@@ -432,9 +452,7 @@ export const sourceEvalServer: ServerModule = {
     }));
     app.post("/api/admin/source-eval/candidates/:id/reprobe", adminRoute(async (req, _reply, admin) => {
       requireCollecting();
-      const result = await reprobeCandidate(intParam(req), admin.name);
-      await audit(admin.name, "source-eval.candidate.reprobe", `candidate:${result.id}`, null, null, { status: result.status });
-      return result;
+      return reprobeCandidate(intParam(req), admin.name);
     }));
     app.post("/api/admin/source-eval/candidates/extract", adminRoute(async () => {
       requireCollecting();
@@ -452,17 +470,18 @@ export const sourceEvalServer: ServerModule = {
       if (!b || typeof b !== "object" || Array.isArray(b)) throw Object.assign(new Error("settings payload must be an object"), { statusCode: 400 });
       validateSettingsPayload(b);
       const updated: string[] = [];
-      for (const [key, value] of Object.entries(b)) {
-        if (key === "weight_paused") await setWeightPaused(!!value, admin.name);
-        else await setSetting(key as keyof typeof DEFAULT_SETTINGS, value as never);
-        if (key === "hidden_categories") {
-          const categories = Array.isArray(value) ? value.map(String) : [];
-          await sql`INSERT INTO settings (key, value, updated_by) VALUES ('public_hidden_categories', ${sql.json(categories as never)}, 'source-eval')
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
+      await sql.begin(async (tx) => {
+        for (const [key, value] of Object.entries(b)) {
+          await setSetting(key as keyof typeof DEFAULT_SETTINGS, value as never, tx);
+          if (key === "hidden_categories") {
+            const categories = Array.isArray(value) ? value.map(String) : [];
+            await tx`INSERT INTO settings (key, value, updated_by) VALUES ('public_hidden_categories', ${tx.json(categories as never)}, 'source-eval')
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
+          }
+          await audit(admin.name, "source-eval.setting", `setting:${key}`, null, null, { key, value }, { db: tx });
+          updated.push(key);
         }
-        await audit(admin.name, "source-eval.setting", `setting:${key}`, null, null, { key, value });
-        updated.push(key);
-      }
+      });
       return { updated, settings: await getSettings() };
     }));
   },

@@ -230,12 +230,13 @@ async function queryHotCovers({ entries }: HotRanking) {
   const rows = await sql<{ story_id: number; m: { url: string; width?: number; height?: number } }[]>`
     SELECT DISTINCT ON (p.story_id) p.story_id, img.m
     FROM publications p JOIN articles a ON a.id = p.article_id
+    LEFT JOIN sources s ON s.id = p.source_id
     CROSS JOIN LATERAL (
       SELECT m FROM jsonb_array_elements(coalesce(a.media, '[]'::jsonb)) m
       WHERE m->>'kind' = 'image' AND coalesce((m->>'width')::numeric, 800) >= 480 LIMIT 1
     ) img
     WHERE p.story_id = ANY(${ids}::bigint[]) AND ${listedCondition(at)} AND p.body_mode <> 'summary'
-    ORDER BY p.story_id, (p.article_id::text = ANY(${reps}::text[])) DESC, p.first_party DESC, p.selected DESC, coalesce(p.score, 0) DESC, p.article_id`;
+    ORDER BY p.story_id, (p.article_id::text = ANY(${reps}::text[])) DESC, (s.tier = 'T1') DESC, p.selected DESC, coalesce(p.score, 0) DESC, p.article_id`;
   const covers = new Map(rows.map((c) => [Number(c.story_id), { url: c.m.url, width: typeof c.m.width === "number" ? c.m.width : null, height: typeof c.m.height === "number" ? c.m.height : null }]));
   return covers;
 }

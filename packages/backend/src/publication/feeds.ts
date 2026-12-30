@@ -157,7 +157,7 @@ type NoticeFor = (feedPath: string) => FeedNotice | null;
 export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKey | null, { now = new Date(), notice, country = null }: { now?: Date; notice?: NoticeFor; country?: string | null } = {}): Promise<string> {
   const includeContent = kind === "selected-full";
   const scope = kind === "all"
-    ? sql`${listedCondition(now)} AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
+    ? sql`${listedCondition(now)} ${countryCondition(country)} AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
         AND coalesce(p.published_at, p.discovered_at) <= ${now}`
     : sql`${seatedCondition(now)} ${publicCategoryCondition(category)} ${countryCondition(country)}
         ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;

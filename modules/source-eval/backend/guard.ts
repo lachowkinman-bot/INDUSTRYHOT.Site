@@ -89,7 +89,7 @@ async function withSourceLock<T>(sourceId: string, fn: (tx: Db) => Promise<T>): 
   }) as Promise<T>;
 }
 
-/** Serialized state transition for callers outside guard.ts (Phase A audit verdict, pack deprecation/enable). */
+/** Serialized state transition for callers outside guard.ts (pack deprecation/enable). */
 export async function lockedTransition(
   sourceId: string,
   to: GuardState,
@@ -99,6 +99,22 @@ export async function lockedTransition(
   patch: TransitionPatch = {},
 ): Promise<GuardRow> {
   return withSourceLock(sourceId, (tx) => transitionState(sourceId, to, reason, actor, detail, patch, tx));
+}
+
+/**
+ * Phase A audit verdict: decide inside the source lock so a concurrent manual quarantine cannot be
+ * overwritten by a stale pre-lock read. Already blocked sources keep their state and recovery rule.
+ */
+export async function applyAuditOutcome(sourceId: string, actor: string, detail: Record<string, unknown> = {}): Promise<GuardRow> {
+  return withSourceLock(sourceId, async (tx) => {
+    const before = await getGuardState(sourceId, tx);
+    if (before.state === "quarantined" || before.state === "pending_review") {
+      return transitionState(sourceId, before.state, before.reason, actor, detail, {}, tx);
+    }
+    return transitionState(sourceId, "pending_review", "audit_review", actor, detail, {
+      last_probe_at: new Date(), next_probe_at: new Date(Date.now() + WEEK_MS),
+    }, tx);
+  });
 }
 
 async function recordFetchOutcomeTx(tx: Db, input: {

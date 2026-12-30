@@ -81,7 +81,7 @@ docker compose run --rm setup && docker compose up -d
 
 #### 信源检索评估（source-eval）模块（2026 年 12 月 30 日）
 
-新增模块 `modules/source-eval/`，含自己的迁移 `0090`–`0104`（只新增 `source_eval_*` 表与列，不修改既有表；每个迁移一条在线语句，含一个并发索引），随 `setup` 的 `scripts/seed.ts` 在既有种子插入后同步版本化的按领域/国家信源包；旧部署首次升级会把现有信源登记为基线信源包并保留本地修改，不需手工迁移。新增定时任务 `source-eval.first-run`、`source-eval.reprobe`、`source-eval.exposures`、`source-eval.outbound`、`source-eval.llm-nominate`：其中会抓取外部信源的 `first-run`/`reprobe`/`outbound` 仅在 `COLLECT_ENABLED=true` 时注册，`llm-nominate` 还需 `MODEL_CALLS_ENABLED=true`；后台仍可在开关关闭时手动执行。新增设置存在模块自己的 `source_eval_settings` 表；公开站隐藏领域由核心 `settings` 的 `public_hidden_categories` 控制，不新增环境变量。需要独立 PostgreSQL 的角色保持不变。
+新增模块 `modules/source-eval/`，含自己的迁移 `0090`–`0104`（只新增 `source_eval_*` 表与列，不修改既有表；每个迁移一条在线语句，含一个并发索引），随 `setup` 的 `scripts/seed.ts` 在既有种子插入后同步版本化的按领域/国家信源包；旧部署首次升级会把现有信源登记为基线信源包并保留本地修改，不需手工迁移。新增定时任务 `source-eval.first-run`、`source-eval.reprobe`、`source-eval.exposures`、`source-eval.outbound`、`source-eval.llm-nominate`：其中会抓取外部信源的 `first-run`/`reprobe`/`outbound` 仅在 `COLLECT_ENABLED=true` 时注册，`llm-nominate` 还需 `MODEL_CALLS_ENABLED=true`；后台手动执行同样要求对应开关打开（`COLLECT_ENABLED=false` 时相关接口返回 409，仅既有核心信源预览按 `docs/sources.md` 的约定例外）。新增设置存在模块自己的 `source_eval_settings` 表；公开站隐藏领域由核心 `settings` 的 `public_hidden_categories` 控制，不新增环境变量。需要独立 PostgreSQL 的角色保持不变。
 
 #### 日报缺期告警按日期跟踪
 

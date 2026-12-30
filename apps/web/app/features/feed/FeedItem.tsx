@@ -50,7 +50,7 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
             {item.sameEvent ? <SameEventBadge /> : <SelectedBadge />}
           </span>
         )}
-        {group && group.reportCount <= 1 && !item.sameEvent && (
+        {(!group || group.reportCount <= 1) && !item.sameEvent && (
           <span className="rounded-full bg-bg-sunk px-1.5 py-0.5 text-[11px] text-ink-4" title="当前仅有单一来源报道">单一来源</span>
         )}
         {item.source.firstParty === false && (

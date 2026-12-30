@@ -25,6 +25,7 @@ export interface WeightRow {
 }
 
 interface ExposureRow {
+  id: number;
   article_id: string;
   source_id: string;
   domain: string;
@@ -78,10 +79,16 @@ export async function computeWeights(now = Date.now()): Promise<{
   const minSample = Math.max(1, Number(settings.weight_min_sample) || 1);
   const halfLifeDays = Math.max(1, Number(settings.weight_half_life_days) || 90);
   const [exposures, feedback] = await Promise.all([
-    sql<ExposureRow[]>`SELECT article_id, source_id, domain, country, dimension, recorded_at FROM source_eval_exposures`,
+    sql<ExposureRow[]>`SELECT id, article_id, source_id, domain, country, dimension, recorded_at FROM source_eval_exposures`,
     sql<FeedbackRow[]>`SELECT article_id, verdict, source_id, domain, country, dimension, updated_at FROM source_eval_feedback`,
   ]);
-  const exposedArticles = new Set(exposures.map((row) => row.article_id));
+  const latestExposureByArticle = new Map<string, ExposureRow>();
+  for (const exposure of exposures) {
+    const current = latestExposureByArticle.get(exposure.article_id);
+    const at = new Date(exposure.recorded_at).getTime();
+    const prevAt = current ? new Date(current.recorded_at).getTime() : -Infinity;
+    if (!current || at > prevAt || (at === prevAt && exposure.id > current.id)) latestExposureByArticle.set(exposure.article_id, exposure);
+  }
   interface Agg { domain: string; country: string; dimension: string; sourceId: string; exposures: number; expWeighted: number; pos: number; neg: number; useful: number; useless: number; inaccurate: number; sampleCount: number }
   const slices = new Map<string, Agg>();
   const keyOf = (domain: string, country: string, dimension: string, sourceId: string) => `${domain}\u0000${country}\u0000${dimension}\u0000${sourceId}`;
@@ -96,10 +103,11 @@ export async function computeWeights(now = Date.now()): Promise<{
     slices.set(key, agg);
   }
   for (const row of feedback) {
-    if (!exposedArticles.has(row.article_id)) continue;
-    const key = keyOf(row.domain, row.country, row.dimension, row.source_id);
+    const exposure = latestExposureByArticle.get(row.article_id);
+    if (!exposure) continue;
+    const key = keyOf(exposure.domain, exposure.country, exposure.dimension, exposure.source_id);
     const agg = slices.get(key) ?? {
-      domain: row.domain, country: row.country, dimension: row.dimension, sourceId: row.source_id,
+      domain: exposure.domain, country: exposure.country, dimension: exposure.dimension, sourceId: exposure.source_id,
       exposures: 0, expWeighted: 0, pos: 0, neg: 0, useful: 0, useless: 0, inaccurate: 0, sampleCount: 0,
     };
     const weight = decay(row.updated_at, now, halfLifeDays);
@@ -139,16 +147,20 @@ export async function computeWeights(now = Date.now()): Promise<{
     const priorSource = regionalOther && regionalOther.sample >= minSample ? regionalOther
       : domainOther && domainOther.sample >= minSample ? domainOther
         : globalOther.sample >= minSample ? globalOther : null;
-    const priorHit = priorSource && priorSource.exp > 0 ? priorSource.pos / priorSource.exp : 0.5;
+    const priorHit = priorSource && priorSource.exp > 0 ? clamp(priorSource.pos / priorSource.exp, 0, 1) : 0.5;
     const priorSample = priorSource?.sample ?? 0;
-    const hitRate = agg.expWeighted > 0 ? agg.pos / agg.expWeighted : 0;
-    const falseRate = agg.expWeighted > 0 ? agg.neg / agg.expWeighted : 0;
+    const rawHit = agg.expWeighted > 0 ? agg.pos / agg.expWeighted : 0;
+    const rawFalse = agg.expWeighted > 0 ? agg.neg / agg.expWeighted : 0;
+    const rateTotal = rawHit + rawFalse;
+    const rateScale = rateTotal > 1 ? 1 / rateTotal : 1;
+    const hitRate = clamp(rawHit * rateScale, 0, 1);
+    const falseRate = clamp(rawFalse * rateScale, 0, 1);
     const [confidenceLow, confidenceHigh] = ci(hitRate, agg.exposures);
     const active = !settings.weight_paused && agg.sampleCount >= minSample && agg.sampleCount > 0;
     let factor = 1;
     if (active) {
       // Prior-shrunk hit rate, bounded downweight only; a source beating its slice prior is never boosted.
-      const smoothedHit = (agg.pos + priorHit * priorStrength) / (agg.expWeighted + priorStrength);
+      const smoothedHit = (hitRate * agg.expWeighted + priorHit * priorStrength) / (agg.expWeighted + priorStrength);
       factor = boundWeightFactor(1 + 0.5 * Math.min(0, smoothedHit - priorHit));
     }
     rows.push({

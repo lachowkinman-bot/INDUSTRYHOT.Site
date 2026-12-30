@@ -58,9 +58,10 @@ export async function exportInsightData() {
 const ImportSchema = z.object({
   version: z.literal(1),
   slices: z.array(z.object({
-    domain: z.string(), country: z.string(), sourceId: z.string(),
-    exposures: z.number(), sampleCount: z.number(), hitRate: z.number(), falseRate: z.number(),
-    factor: z.number(), status: z.string(),
+    domain: z.string().max(120), country: z.string().max(120), sourceId: z.string().max(200),
+    exposures: z.number().int().min(0), sampleCount: z.number().int().min(0),
+    hitRate: z.number().min(0).max(1), falseRate: z.number().min(0).max(1),
+    factor: z.number().min(0).max(1), status: z.string().max(500),
   })).max(5000),
 });
 

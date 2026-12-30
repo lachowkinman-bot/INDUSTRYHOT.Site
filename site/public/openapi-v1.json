@@ -52,6 +52,15 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 60
+            },
+            "description": "Optional country/region tag (for example 日本 or 德国)."
+          },
+          {
             "name": "window",
             "in": "query",
             "schema": {

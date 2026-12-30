@@ -1,5 +1,5 @@
 // Module settings: switches, limits and defaults shared by the api routes and the worker schedules.
-import { sql } from "@aihot/backend/db";
+import { sql, type Db } from "@aihot/backend/db";
 
 export const DEFAULT_SETTINGS = {
   auto_run_enabled: true,
@@ -34,8 +34,8 @@ export async function getSetting<K extends keyof ModuleSettings>(key: K): Promis
   return row ? row.value : DEFAULT_SETTINGS[key];
 }
 
-export async function setSetting<K extends keyof ModuleSettings>(key: K, value: ModuleSettings[K]) {
-  await sql`INSERT INTO source_eval_settings (key, value, updated_at) VALUES (${key}, ${sql.json(value as never)}, now())
+export async function setSetting<K extends keyof ModuleSettings>(key: K, value: ModuleSettings[K], db: Db = sql) {
+  await db`INSERT INTO source_eval_settings (key, value, updated_at) VALUES (${key}, ${db.json(value as never)}, now())
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   return value;
 }

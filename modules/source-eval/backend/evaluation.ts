@@ -1,12 +1,46 @@
 // Phase A diagnostics, Phase B limited first evaluation, exposures, sampling, admin feedback and stats.
+import { randomUUID } from "node:crypto";
 import { config } from "@aihot/backend/config";
 import { sql } from "@aihot/backend/db";
 import { queueProcessing } from "@aihot/backend/jobs/content";
 import { modelFor } from "@aihot/backend/editorial/models";
 import { MODELS } from "@aihot/backend/providers/llm";
-import { getSettings } from "./settings.ts";
-import { applyProbeOutcome, getGuardState, lockedTransition, type GuardState } from "./guard.ts";
+import { getSettings, type ModuleSettings } from "./settings.ts";
+import { applyAuditOutcome, applyProbeOutcome, type GuardState } from "./guard.ts";
 import { loadSourceRow, probeWithTimeout, type ProbeMetrics } from "./probe.ts";
+
+const PHASE_A_LOCK = "phase_a_lock";
+const PHASE_B_LOCK = "phase_b_lock";
+
+/** Acquire a lease row with an owner token under an advisory lock; malformed/stale rows can be reclaimed. */
+async function acquireRunLease(key: string, staleMs: number): Promise<string | null> {
+  const owner = randomUUID();
+  return sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`source-eval-lease:${key}`}))`;
+    const [row] = await tx<{ value: unknown }[]>`SELECT value FROM source_eval_settings WHERE key = ${key}`;
+    if (row) {
+      const value = row.value && typeof row.value === "object" ? row.value as Record<string, unknown> : {};
+      const expiresRaw = value.expiresAt;
+      const atRaw = value.at;
+      const expires = typeof expiresRaw === "string" ? Date.parse(expiresRaw) : NaN;
+      const at = typeof atRaw === "string" ? Date.parse(atRaw) : NaN;
+      const until = Number.isFinite(expires) ? expires : Number.isFinite(at) ? at + staleMs : NaN;
+      if (Number.isFinite(until) && until > Date.now()) return null;
+    }
+    const now = Date.now();
+    await tx`INSERT INTO source_eval_settings (key, value, updated_at) VALUES (${key}, ${tx.json({ at: new Date(now).toISOString(), expiresAt: new Date(now + staleMs).toISOString(), owner } as never)}, now())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+    return owner;
+  });
+}
+
+async function releaseRunLease(key: string, owner: string): Promise<void> {
+  await sql`DELETE FROM source_eval_settings WHERE key = ${key} AND value->>'owner' = ${owner}`;
+}
+
+function blockedDomains(settings: ModuleSettings): string[] {
+  return Object.entries(settings.domain_auto_run).filter(([, enabled]) => enabled === false).map(([domain]) => domain);
+}
 
 export interface SliceKey {
   domain: string;
@@ -63,28 +97,26 @@ export interface PhaseAResult {
 export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } = {}): Promise<PhaseAResult> {
   const settings = await getSettings();
   const emptyCounts = (): Record<GuardState, number> => ({ normal: 0, degraded: 0, quarantined: 0, pending_review: 0 });
-  const staleBefore = new Date(Date.now() - 30 * 60_000).toISOString();
-  const lock = await sql<{ key: string }[]>`
-    INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('phase_a_lock', ${sql.json({ at: new Date().toISOString() } as never)}, now())
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-    WHERE coalesce((source_eval_settings.value->>'at')::timestamptz, now() - interval '1 day') < ${staleBefore}::timestamptz
-    RETURNING key`;
-  if (!lock.length) {
+  const lockOwner = await acquireRunLease(PHASE_A_LOCK, 30 * 60_000);
+  if (!lockOwner) {
     const [latest] = await sql<{ id: number }[]>`SELECT id FROM source_eval_runs WHERE kind = 'phase_a' ORDER BY id DESC LIMIT 1`;
     return { runId: latest?.id ?? 0, counts: emptyCounts(), total: 0, notes: "Phase A 已在运行中" };
   }
   let runId = opts.resumeRunId ?? 0;
   try {
     const allSources = await sql<{ id: string; domain: string | null }[]>`
-      SELECT s.id, e.domain FROM sources s LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id WHERE s.enabled = true ORDER BY s.id`;
+      SELECT s.id, e.domain FROM sources s LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id
+      WHERE s.enabled = true AND coalesce(e.status, 'local') <> 'deprecated' ORDER BY s.id`;
     const sources = allSources.filter((row) => !row.domain || settings.domain_auto_run[row.domain] !== false);
     const counts = emptyCounts();
     const skipIds = new Set<string>();
+    const allowedIds = new Set(sources.map((row) => row.id));
     if (opts.resumeRunId) {
       runId = opts.resumeRunId;
       await sql`UPDATE source_eval_runs SET status = 'running', reason = '', finished_at = NULL WHERE id = ${runId}`;
       const prior = await sql<{ source_id: string; state: GuardState }[]>`SELECT source_id, state FROM source_eval_diagnoses WHERE run_id = ${runId}`;
       for (const row of prior) {
+        if (!allowedIds.has(row.source_id)) continue;
         skipIds.add(row.source_id);
         if (row.state in counts) counts[row.state] += 1;
       }
@@ -107,19 +139,9 @@ export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } =
       let metrics: ProbeMetrics = { httpStatus: null, items: 0, undated: 0, duplicates: 0, selectorHits: 0, sampleTitles: [], ms: 0 };
       let probeError: string | null = null;
       if (audit.review) {
-        const before = await getGuardState(source.id);
-        if (before.state === "quarantined" || before.state === "pending_review") {
-          // An audit note must not downgrade an already blocked source or shorten its recovery rule.
-          const changed = await lockedTransition(source.id, before.state, before.reason, actor, { metrics }, {});
-          state = changed.state;
-          reason = changed.reason;
-        } else {
-          const changed = await lockedTransition(source.id, "pending_review", "audit_review", actor, { metrics }, {
-            last_probe_at: new Date(), next_probe_at: new Date(Date.now() + 7 * 86400_000),
-          });
-          state = changed.state;
-          reason = changed.reason;
-        }
+        const changed = await applyAuditOutcome(source.id, actor, { metrics });
+        state = changed.state;
+        reason = changed.reason;
       } else {
         const result = await probeWithTimeout(row, settings.phase_a_timeout_ms);
         metrics = result.metrics;
@@ -149,7 +171,7 @@ export async function runPhaseA(opts: { actor?: string; resumeRunId?: number } =
     if (runId) await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${runId}`.catch(() => {});
     throw error;
   } finally {
-    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+    await releaseRunLease(PHASE_A_LOCK, lockOwner);
   }
 }
 
@@ -180,7 +202,7 @@ export async function phaseBudgetAllowance(): Promise<number | null> {
       FROM receipt_attempts WHERE service = ${service} AND origin = 'live' AND started_at > now() - interval '1 day'`;
     const [backlog] = await sql<{ queued: number }[]>`
       SELECT count(*)::int AS queued FROM articles
-      WHERE processing_state = 'new' AND processing_queued_at IS NOT NULL AND processing_queued_at > now() - interval '1 day'`;
+      WHERE processing_state = 'new' AND processing_queued_at IS NOT NULL`;
     const reservedCalls = (backlog?.queued ?? 0) * 5;
     const remaining = Math.min(
       budget.per_minute === 0 ? 0 : budget.per_minute - used!.minute,
@@ -200,78 +222,101 @@ export async function phaseBudgetExhausted(): Promise<boolean> {
   return allowance !== null && allowance <= 0;
 }
 
-export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBResult> {
-  const settings = await getSettings();
-  const staleBefore = new Date(Date.now() - 15 * 60_000).toISOString();
-  const lock = await sql<{ key: string }[]>`
-    INSERT INTO source_eval_settings (key, value, updated_at) VALUES ('phase_b_lock', ${sql.json({ at: new Date().toISOString() } as never)}, now())
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-    WHERE coalesce((source_eval_settings.value->>'at')::timestamptz, now() - interval '1 day') < ${staleBefore}::timestamptz
-    RETURNING key`;
-  if (!lock.length) {
-    const [latest] = await sql<{ id: number }[]>`SELECT id FROM source_eval_runs WHERE kind = 'phase_b' ORDER BY id DESC LIMIT 1`;
-    return { runId: latest?.id ?? 0, status: "paused", reason: "phase_b_running", eligible: 0, selected: 0, queued: 0, cap: settings.phase_b_max_items };
-  }
-  try {
-    return await runPhaseBUnlocked(opts, settings);
-  } finally {
-    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_b_lock'`;
-  }
-}
-
-async function runPhaseBUnlocked(opts: { actor?: string }, settings: Awaited<ReturnType<typeof getSettings>>): Promise<PhaseBResult> {
-  const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_b', 'running', '{}'::jsonb) RETURNING id`;
-  const runId = run!.id;
-  if (settings.model_calls_paused || !config.modelCallsEnabled) {
-    const reason = settings.model_calls_paused ? "model_calls_paused" : "model_calls_disabled";
-    await sql`UPDATE source_eval_runs SET status = 'paused', reason = ${reason}, finished_at = now() WHERE id = ${runId}`;
-    return { runId, status: "paused", reason, eligible: 0, selected: 0, queued: 0, cap: settings.phase_b_max_items };
-  }
-  const eligibleRows = await sql<{ id: string; domain: string | null }[]>`
+async function eligiblePhaseBSources(settings: ModuleSettings): Promise<Array<{ id: string; domain: string | null }>> {
+  const blocked = blockedDomains(settings);
+  return sql<{ id: string; domain: string | null }[]>`
     SELECT s.id, e.domain FROM sources s
     LEFT JOIN source_eval_states st ON st.source_id = s.id
     LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id
     WHERE s.enabled = true
       AND coalesce(st.state, 'normal') IN ('normal', 'degraded')
       AND coalesce(e.status, 'local') NOT IN ('pending', 'deprecated')
-      AND s.kind NOT IN ('mp_account', 'external')`;
-  const eligible = eligibleRows.filter((row) => !row.domain || settings.domain_auto_run[row.domain] !== false);
-  const ids = eligible.map((row) => row.id);
-  let queued = 0;
-  let selectedCount = 0;
-  let pausedReason = "";
-  let totalCandidates = 0;
-  if (ids.length) {
-    const all = await sql<{ id: string }[]>`
-      WITH ranked AS (
-        SELECT a.id, row_number() OVER (PARTITION BY a.source_id ORDER BY coalesce(a.published_at, a.discovered_at) DESC, a.id DESC) AS rn
-        FROM articles a
-        WHERE a.source_id = ANY(${ids}::text[])
-          AND a.processing_state = 'new' AND a.processing_queued_at IS NULL
-          AND coalesce(a.published_at, a.discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days})
-      )
-      SELECT id FROM ranked WHERE rn <= ${settings.phase_b_per_source} ORDER BY id`;
-    totalCandidates = all.length;
-    const selected = all.slice(0, settings.phase_b_max_items);
-    selectedCount = selected.length;
-    const allowance = await phaseBudgetAllowance();
-    const byBudget = allowance === null ? selected : selected.slice(0, allowance);
-    if (allowance !== null && byBudget.length < selected.length) pausedReason = "budget_exhausted";
-    for (const row of byBudget) {
-      await queueProcessing(row.id);
-      queued += 1;
-    }
-    if (!pausedReason && totalCandidates > settings.phase_b_max_items) pausedReason = "item_cap";
+      AND s.kind NOT IN ('mp_account', 'external')
+      AND NOT (coalesce(e.domain, '') = ANY(${blocked}::text[]))`;
+}
+
+async function hasPendingEligiblePhaseBArticles(settings: ModuleSettings): Promise<boolean> {
+  const blocked = blockedDomains(settings);
+  const [pending] = await sql<{ n: number }[]>`
+    SELECT count(*)::int AS n
+    FROM articles a
+    JOIN sources s ON s.id = a.source_id
+    LEFT JOIN source_eval_states st ON st.source_id = s.id
+    LEFT JOIN source_eval_pack_entries e ON e.source_id = s.id
+    WHERE coalesce(a.published_at, a.discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days})
+      AND a.processing_state = 'new' AND a.processing_queued_at IS NULL
+      AND s.enabled = true
+      AND coalesce(st.state, 'normal') IN ('normal', 'degraded')
+      AND coalesce(e.status, 'local') NOT IN ('pending', 'deprecated')
+      AND s.kind NOT IN ('mp_account', 'external')
+      AND NOT (coalesce(e.domain, '') = ANY(${blocked}::text[]))`;
+  return (pending?.n ?? 0) > 0;
+}
+
+export async function runPhaseB(opts: { actor?: string } = {}): Promise<PhaseBResult> {
+  const settings = await getSettings();
+  const lockOwner = await acquireRunLease(PHASE_B_LOCK, 15 * 60_000);
+  if (!lockOwner) {
+    const [latest] = await sql<{ id: number }[]>`SELECT id FROM source_eval_runs WHERE kind = 'phase_b' ORDER BY id DESC LIMIT 1`;
+    return { runId: latest?.id ?? 0, status: "paused", reason: "phase_b_running", eligible: 0, selected: 0, queued: 0, cap: settings.phase_b_max_items };
   }
-  const status: PhaseBResult["status"] = totalCandidates === 0 ? "waiting" : pausedReason ? "paused" : "completed";
-  const finalReason = totalCandidates === 0 ? "no_articles_yet" : pausedReason;
-  const progress = {
-    eligible: ids.length, candidates: totalCandidates, selected: selectedCount, queued,
-    cap: settings.phase_b_max_items, perSource: settings.phase_b_per_source,
-    windowDays: settings.phase_b_window_days, actor: opts.actor ?? "first-run",
-  };
-  await sql`UPDATE source_eval_runs SET status = ${status}, reason = ${finalReason}, progress = ${sql.json(progress as never)}, finished_at = now() WHERE id = ${runId}`;
-  return { runId, status, reason: finalReason, eligible: ids.length, selected: selectedCount, queued, cap: settings.phase_b_max_items };
+  try {
+    return await runPhaseBUnlocked(opts, settings);
+  } finally {
+    await releaseRunLease(PHASE_B_LOCK, lockOwner);
+  }
+}
+
+async function runPhaseBUnlocked(opts: { actor?: string }, settings: ModuleSettings): Promise<PhaseBResult> {
+  const [run] = await sql<{ id: number }[]>`INSERT INTO source_eval_runs (kind, status, progress) VALUES ('phase_b', 'running', '{}'::jsonb) RETURNING id`;
+  const runId = run!.id;
+  try {
+    if (settings.model_calls_paused || !config.modelCallsEnabled) {
+      const reason = settings.model_calls_paused ? "model_calls_paused" : "model_calls_disabled";
+      await sql`UPDATE source_eval_runs SET status = 'paused', reason = ${reason}, finished_at = now() WHERE id = ${runId}`;
+      return { runId, status: "paused", reason, eligible: 0, selected: 0, queued: 0, cap: settings.phase_b_max_items };
+    }
+    const eligible = await eligiblePhaseBSources(settings);
+    const ids = eligible.map((row) => row.id);
+    let queued = 0;
+    let selectedCount = 0;
+    let pausedReason = "";
+    let totalCandidates = 0;
+    if (ids.length) {
+      const all = await sql<{ id: string }[]>`
+        WITH ranked AS (
+          SELECT a.id, row_number() OVER (PARTITION BY a.source_id ORDER BY coalesce(a.published_at, a.discovered_at) DESC, a.id DESC) AS rn
+          FROM articles a
+          WHERE a.source_id = ANY(${ids}::text[])
+            AND a.processing_state = 'new' AND a.processing_queued_at IS NULL
+            AND coalesce(a.published_at, a.discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days})
+        )
+        SELECT id FROM ranked WHERE rn <= ${settings.phase_b_per_source} ORDER BY id`;
+      totalCandidates = all.length;
+      const selected = all.slice(0, settings.phase_b_max_items);
+      selectedCount = selected.length;
+      const allowance = await phaseBudgetAllowance();
+      const byBudget = allowance === null ? selected : selected.slice(0, allowance);
+      if (allowance !== null && byBudget.length < selected.length) pausedReason = "budget_exhausted";
+      for (const row of byBudget) {
+        await queueProcessing(row.id);
+        queued += 1;
+      }
+      if (!pausedReason && totalCandidates > settings.phase_b_max_items) pausedReason = "item_cap";
+    }
+    const status: PhaseBResult["status"] = totalCandidates === 0 ? "waiting" : pausedReason ? "paused" : "completed";
+    const finalReason = totalCandidates === 0 ? "no_articles_yet" : pausedReason;
+    const progress = {
+      eligible: ids.length, candidates: totalCandidates, selected: selectedCount, queued,
+      cap: settings.phase_b_max_items, perSource: settings.phase_b_per_source,
+      windowDays: settings.phase_b_window_days, actor: opts.actor ?? "first-run",
+    };
+    await sql`UPDATE source_eval_runs SET status = ${status}, reason = ${finalReason}, progress = ${sql.json(progress as never)}, finished_at = now() WHERE id = ${runId}`;
+    return { runId, status, reason: finalReason, eligible: ids.length, selected: selectedCount, queued, cap: settings.phase_b_max_items };
+  } catch (error) {
+    await sql`UPDATE source_eval_runs SET status = 'failed', reason = 'interrupted', finished_at = now() WHERE id = ${runId}`.catch(() => {});
+    throw error;
+  }
 }
 
 /** Automatic first run: Phase A once, then Phase B once after Phase A completes. Both remain manual-rerunnable. */
@@ -314,10 +359,10 @@ export async function runFirstRun(): Promise<{ action: "none" | "phase_a" | "pha
       || ((phaseB.reason === "model_calls_paused" || phaseB.reason === "model_calls_disabled") && !settings.model_calls_paused && config.modelCallsEnabled)
     ));
   if (waitingOrUnblocked) {
-    const [pending] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM articles WHERE coalesce(published_at, discovered_at) >= now() - make_interval(days => ${settings.phase_b_window_days}) AND processing_state = 'new' AND processing_queued_at IS NULL`;
-    if (!pending?.n) return { action: "none" };
-    await sql`UPDATE source_eval_runs SET status = 'superseded', finished_at = now() WHERE id = ${phaseB.id}`;
+    if (!(await hasPendingEligiblePhaseBArticles(settings))) return { action: "none" };
     const result = await runPhaseB({ actor: "first-run" });
+    if (result.reason === "phase_b_running") return { action: "none" };
+    await sql`UPDATE source_eval_runs SET status = 'superseded', finished_at = now() WHERE id = ${phaseB.id}`;
     return { action: "phase_b", result };
   }
   return { action: "none" };
@@ -396,7 +441,10 @@ export async function setFeedback(input: { articleId: string; verdict: "useful" 
   if (!["useful", "useless", "inaccurate"].includes(input.verdict)) throw Object.assign(new Error("unknown feedback verdict"), { statusCode: 400 });
   const [article] = await sql<{ source_id: string }[]>`SELECT source_id FROM articles WHERE id = ${input.articleId}`;
   if (!article) throw Object.assign(new Error("article not found"), { statusCode: 404 });
-  const slice = await sliceForSource(article.source_id);
+  const [exposed] = await sql<{ domain: string; country: string; dimension: string }[]>`
+    SELECT domain, country, dimension FROM source_eval_exposures
+    WHERE article_id = ${input.articleId} ORDER BY recorded_at DESC, id DESC LIMIT 1`;
+  const slice = exposed ?? await sliceForSource(article.source_id);
   const [row] = await sql<{ article_id: string; verdict: string; note: string; domain: string; country: string; dimension: string; source_id: string; actor: string }[]>`
     INSERT INTO source_eval_feedback (article_id, verdict, note, source_id, domain, country, dimension, actor, updated_at)
     VALUES (${input.articleId}, ${input.verdict}, ${input.note ?? ""}, ${article.source_id}, ${slice.domain}, ${slice.country}, ${slice.dimension}, ${input.actor}, now())
@@ -424,9 +472,9 @@ export async function listFeedback(limit = 100) {
     ORDER BY f.updated_at DESC LIMIT ${limit}`;
 }
 
-export async function reviewInaccurateFeedback(articleId: string, note: string, actor: string) {
+export async function reviewInaccurateFeedback(articleId: string, note: string, _actor: string) {
   const [row] = await sql<{ article_id: string; verdict: string; reviewed_at: Date; review_note: string; actor: string }[]>`
-    UPDATE source_eval_feedback SET reviewed_at = now(), review_note = ${note}, actor = ${actor}, updated_at = now()
+    UPDATE source_eval_feedback SET reviewed_at = now(), review_note = ${note}
     WHERE article_id = ${articleId} AND verdict = 'inaccurate'
     RETURNING article_id, verdict, reviewed_at, review_note, actor`;
   if (!row) throw Object.assign(new Error("inaccurate feedback not found"), { statusCode: 404 });
@@ -456,14 +504,17 @@ export async function feedbackStats(): Promise<SliceStats[]> {
     source_id: string; domain: string; country: string; dimension: string;
     useful: number; useless: number; inaccurate: number; sample_count: number;
   }[]>`
-    SELECT f.source_id, f.domain, f.country, f.dimension,
+    SELECT f.source_id, x.domain, x.country, x.dimension,
       count(*) FILTER (WHERE f.verdict = 'useful')::int AS useful,
       count(*) FILTER (WHERE f.verdict = 'useless')::int AS useless,
       count(*) FILTER (WHERE f.verdict = 'inaccurate')::int AS inaccurate,
       count(*)::int AS sample_count
     FROM source_eval_feedback f
-    WHERE EXISTS (SELECT 1 FROM source_eval_exposures x WHERE x.article_id = f.article_id)
-    GROUP BY f.source_id, f.domain, f.country, f.dimension`;
+    JOIN LATERAL (
+      SELECT e.domain, e.country, e.dimension FROM source_eval_exposures e
+      WHERE e.article_id = f.article_id ORDER BY e.recorded_at DESC, e.id DESC LIMIT 1
+    ) x ON true
+    GROUP BY f.source_id, x.domain, x.country, x.dimension`;
   const map = new Map<string, SliceStats>();
   for (const row of exposures) {
     const key = `${row.domain}\u0000${row.country}\u0000${row.dimension}\u0000${row.source_id}`;

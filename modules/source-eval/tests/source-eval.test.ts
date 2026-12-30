@@ -11,14 +11,16 @@ import { buildApp } from "../../../apps/api/src/app.ts";
 import { sourceEvalServer } from "../server.ts";
 import { syncBaselinePacks, syncPacks, applySourceOverride, resolveConflict, type SourcePack } from "../backend/packs.ts";
 import { applyProbeOutcome, blockReason, getGuardState, manualOverride, recordFetchOutcome, reprobeSource, stateLog } from "../backend/guard.ts";
-import { ensureDailySample, feedbackStats, listSampling, phaseBudgetExhausted, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
+import { ensureDailySample, feedbackStats, listSampling, phaseBudgetExhausted, phaseStatus, recordPublicExposures, reviewInaccurateFeedback, runFirstRun, runPhaseA, runPhaseB, setFeedback } from "../backend/evaluation.ts";
 import { computeWeights, selectionAdjustment, setWeightPaused } from "../backend/weights.ts";
 import { loadPool } from "@aihot/backend/publication/pool";
+import { itemFeed } from "@aihot/backend/publication/feeds";
+import { selectedSnapshot } from "@aihot/backend/publication/v1";
 import { exportMarkdown, loadItemDetail } from "@aihot/backend/publication/detail";
 import { itemAvailability } from "@aihot/backend/publication/availability";
 import { getSettings } from "../backend/settings.ts";
 import { importInsightData, buildInsightReport, exportInsightData } from "../backend/insights.ts";
-import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, reprobeCandidate, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
+import { enableCandidate, extractOutboundHosts, listCandidates, llmNominateCandidates, needsExtraKey, registerSearchProvider, rejectCandidate, reprobeCandidate, searchProviderCandidates, submitCandidateUrl } from "../backend/candidates.ts";
 import { fetchNow } from "@aihot/backend/admin/sources";
 import { setSetting } from "../backend/settings.ts";
 import { pointModels, stub } from "../../../tests/setup.ts";
@@ -415,6 +417,15 @@ test("outbound host extraction clusters repeated citations and skips local/examp
   assert.deepEqual([...hosts.keys()], ["official.example.jp"]);
   assert.equal(hosts.get("official.example.jp")!.count, 2);
   assert.deepEqual(hosts.get("official.example.jp")!.articles, ["a", "b"]);
+  const singleArticle = extractOutboundHosts([
+    { id: "one", body_text: "https://solo.example.net/a https://solo.example.net/b", body_html: "" },
+  ]);
+  assert.equal(singleArticle.has("solo.example.net"), false, "repeated links in one article count once");
+  const substringSafe = extractOutboundHosts([
+    { id: "w", body_text: "https://example.com.evil.net/x https://example.com/y", body_html: "" },
+  ], 1);
+  assert.ok(substringSafe.has("example.com.evil.net"), "placeholder skip is host-bounded");
+  assert.equal(substringSafe.has("example.com"), false);
 });
 
 test("LLM nomination uses the configured model, respects pause, and runs nominations through the candidate probe", async () => {
@@ -534,4 +545,308 @@ test("insight report is advisory, export/import is confirmed and never modifies 
   assert.equal(imported.imported, 0);
   const settings = await sql<{ key: string; value: unknown }[]>`SELECT key, value FROM source_eval_settings WHERE key = 'imported_summary'`;
   assert.equal(settings.length, 1);
+});
+
+test("moved pack sources adopt pack changes, keep only real local overrides, and local entries survive sync", async () => {
+  await sql`DELETE FROM source_eval_pack_entries`;
+  await sql`DELETE FROM source_eval_packs`;
+  await sql`DELETE FROM source_eval_overrides`;
+  await sql`DELETE FROM source_eval_settings WHERE key = 'packs_initialized'`;
+  const sourceId = `te-move-${T}`;
+  const source = (name: string, url: string, tier: string) => ({
+    id: sourceId, name, kind: "rss", config: { feedUrl: url }, tier, tags: ["hotel"], participation_mode: "editorial", interval_minutes: 60,
+  });
+  const pack1: SourcePack = { domain: "move-a", country: "MA", version: "m1", sources: [source("Mover Old", "https://old.example/feed.xml", "T2")] };
+  await syncPacks([pack1]);
+  await sql`UPDATE sources SET name = 'Local Mover' WHERE id = ${sourceId}`;
+  await applySourceOverride({ sourceId, before: { name: "Mover Old" }, after: { name: "Local Mover" }, actor: "admin" }, sql);
+  const pack2: SourcePack = {
+    domain: "move-b", country: "MB", version: "m2",
+    sources: [{ ...source("Mover New", "https://new.example/feed.xml", "T1"), tags: ["finance"], interval_minutes: 90 }],
+  };
+  const result = await syncPacks([pack2]);
+  assert.equal(result.conflicts, 1);
+  const [moved] = await sql<{ name: string; tier: string; first_party: boolean; config: Record<string, unknown>; tags: string[]; interval_minutes: number }[]>`
+    SELECT name, tier, first_party, config, tags, interval_minutes FROM sources WHERE id = ${sourceId}`;
+  assert.equal(moved!.name, "Local Mover");
+  assert.equal(moved!.tier, "T1");
+  assert.equal(moved!.first_party, true);
+  assert.equal(moved!.config.feedUrl, "https://new.example/feed.xml");
+  assert.deepEqual(moved!.tags, ["finance"]);
+  assert.equal(moved!.interval_minutes, 90);
+  const [entry] = await sql<{ pack_domain: string; pack_country: string; pack_version: string; conflicts: Record<string, { incoming: unknown }> }[]>`
+    SELECT pack_domain, pack_country, pack_version, conflicts FROM source_eval_pack_entries WHERE source_id = ${sourceId}`;
+  assert.equal(entry!.pack_domain, "move-b");
+  assert.equal(entry!.pack_country, "MB");
+  assert.equal(entry!.pack_version, "m2");
+  assert.equal(entry!.conflicts.name?.incoming, "Mover New");
+  const overrides = await sql<{ field: string }[]>`SELECT field FROM source_eval_overrides WHERE source_id = ${sourceId} ORDER BY field`;
+  assert.deepEqual(overrides.map((row) => row.field), ["name"], "unchanged maintainer edits become adoption, not fake overrides");
+  const [queued] = await sql`SELECT key FROM settings WHERE key = ${`republish.source:${sourceId}`}`;
+  assert.ok(queued, "publication-field change queues republish");
+  const badRestore = await app.inject({ method: "POST", url: `/api/admin/source-eval/sources/${sourceId}/action`, headers, payload: { action: "restore_field", field: "enabled" } });
+  assert.equal(badRestore.statusCode, 400);
+  const badChoice = await app.inject({ method: "POST", url: "/api/admin/source-eval/packs/resolve", headers, payload: { sourceId, field: "name", choice: "bogus" } });
+  assert.equal(badChoice.statusCode, 400);
+  const [stillConflicted] = await sql<{ conflicts: Record<string, unknown> }[]>`SELECT conflicts FROM source_eval_pack_entries WHERE source_id = ${sourceId}`;
+  assert.ok(stillConflicted!.conflicts.name);
+  const badPackEnable = await app.inject({ method: "POST", url: "/api/admin/source-eval/packs/enable", headers, payload: { sourceId: [sourceId] } });
+  assert.equal(badPackEnable.statusCode, 400);
+  const localId = `te-local-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at)
+    VALUES (${localId}, 'Local Candidate', 'rss', ${sql.json({ feedUrl: "https://local.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${localId}, 'local', '', '', '', '', 'active', 'local', ${sql.json({ id: localId, kind: "rss", name: "Local Candidate", config: {}, tier: "T2" } as never)}, now())`;
+  await syncPacks([pack2]);
+  const [localEntry] = await sql<{ status: string }[]>`SELECT status FROM source_eval_pack_entries WHERE source_id = ${localId}`;
+  assert.equal(localEntry!.status, "active", "local entries are never deprecated by pack sync");
+});
+
+test("settings transaction rolls back module and core writes on enforcement failure", async () => {
+  const before = await getSettings();
+  const [auditBefore] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.setting'`;
+  await sql`CREATE OR REPLACE FUNCTION source_eval_test_fail_hidden() RETURNS trigger AS $$
+    BEGIN
+      IF NEW.key = 'public_hidden_categories' THEN RAISE EXCEPTION 'forced core write failure'; END IF;
+      RETURN NEW;
+    END;
+  $$ LANGUAGE plpgsql`;
+  await sql`DROP TRIGGER IF EXISTS source_eval_test_fail_hidden_trg ON settings`;
+  await sql`CREATE TRIGGER source_eval_test_fail_hidden_trg BEFORE INSERT OR UPDATE ON settings
+    FOR EACH ROW EXECUTE FUNCTION source_eval_test_fail_hidden()`;
+  try {
+    const response = await app.inject({
+      method: "POST", url: "/api/admin/source-eval/settings", headers,
+      payload: { hidden_categories: ["legal"], phase_a_concurrency: 11 },
+    });
+    assert.equal(response.statusCode, 500);
+    const after = await getSettings();
+    assert.deepEqual(after.hidden_categories, before.hidden_categories);
+    assert.equal(after.phase_a_concurrency, before.phase_a_concurrency);
+    const [auditAfter] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.setting'`;
+    assert.equal(auditAfter!.n, auditBefore!.n);
+  } finally {
+    await sql`DROP TRIGGER IF EXISTS source_eval_test_fail_hidden_trg ON settings`;
+    await sql`DROP FUNCTION IF EXISTS source_eval_test_fail_hidden()`;
+  }
+});
+
+test("settings validate domain_auto_run keys and candidate config cannot be overridden by evidence", async () => {
+  const badDomain = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { domain_auto_run: { bogus_domain: true } } });
+  assert.equal(badDomain.statusCode, 400);
+  const badProto = await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { domain_auto_run: { "": true } } });
+  assert.equal(badProto.statusCode, 400);
+  const feedA = await localRss(rssXml(2));
+  const feedB = await localRss(rssXml(2));
+  try {
+    const submitted = await submitCandidateUrl({ url: feedA.url, kind: "rss", channel: "url", evidence: { config: { feedUrl: feedB.url } } }, "tester");
+    assert.equal((submitted.evidence as { config: { feedUrl: string } }).config.feedUrl, feedA.url);
+    const enabled = await enableCandidate(submitted.id, "tester");
+    assert.equal(enabled.status, "enabled");
+    const [src] = await sql<{ config: Record<string, unknown> }[]>`SELECT config FROM sources WHERE id = ${enabled.source_id}`;
+    assert.equal(src!.config.feedUrl, feedA.url);
+    await assert.rejects(() => reprobeCandidate(submitted.id, "tester"), /只有已拒绝/);
+    await assert.rejects(() => rejectCandidate(submitted.id, "manual", "tester"), /已启用/);
+    const [dup] = await sql<{ id: number }[]>`
+      INSERT INTO source_eval_candidates (url, kind, title, channel, status, evidence, probe, requires_key, updated_at)
+      VALUES (${feedA.url}, 'web_list', 'dup', 'url', 'rejected', '{}'::jsonb, '{}'::jsonb, false, now()) RETURNING id`;
+    await assert.rejects(() => reprobeCandidate(dup!.id, "tester"), /候选与已有信源重复/);
+    const [candDup] = await sql<{ id: number }[]>`
+      INSERT INTO source_eval_candidates (url, kind, title, channel, status, evidence, probe, requires_key, updated_at)
+      VALUES (${feedB.url}, 'rss', 'dup2', 'url', 'candidate', '{}'::jsonb, '{}'::jsonb, false, now()) RETURNING id`;
+    await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at)
+      VALUES (${`dup-src-${T}`}, 'Dup Src', 'rss', ${sql.json({ feedUrl: feedB.url } as never)}, 'T2', 'editorial', '2100-01-01')`;
+    await assert.rejects(() => enableCandidate(candDup!.id, "tester"), /候选与已有信源重复/);
+    const feedC = await localRss(rssXml(2));
+    try {
+      const [rejected] = await sql<{ id: number }[]>`
+        INSERT INTO source_eval_candidates (url, kind, title, channel, status, evidence, probe, requires_key, updated_at)
+        VALUES (${feedC.url}, 'web_list', 'reuse', 'url', 'rejected', '{}'::jsonb, '{}'::jsonb, false, now()) RETURNING id`;
+      const resubmitted = await submitCandidateUrl({ url: feedC.url, kind: "web_list", channel: "url" }, "tester");
+      assert.equal(resubmitted.id, rejected!.id, "rejected URL is reused even when detection changes kind");
+      assert.equal(resubmitted.kind, "rss");
+      const rows = await sql`SELECT id FROM source_eval_candidates WHERE url = ${feedC.url}`;
+      assert.equal(rows.length, 1);
+      await sql`UPDATE source_eval_candidates SET status = 'rejected' WHERE id = ${resubmitted.id}`;
+      const [auditBefore] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.candidate.reprobe' AND subject = ${`candidate:${resubmitted.id}`}`;
+      const previous = process.env.COLLECT_ENABLED;
+      process.env.COLLECT_ENABLED = "true";
+      try {
+        const response = await app.inject({ method: "POST", url: `/api/admin/source-eval/candidates/${resubmitted.id}/reprobe`, headers });
+        assert.equal(response.statusCode, 200);
+        const [auditAfter] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.candidate.reprobe' AND subject = ${`candidate:${resubmitted.id}`}`;
+        assert.equal(auditAfter!.n, auditBefore!.n + 1, "one reprobe mutation writes one audit row");
+      } finally {
+        if (previous === undefined) delete process.env.COLLECT_ENABLED;
+        else process.env.COLLECT_ENABLED = previous;
+      }
+    } finally {
+      await feedC.close();
+    }
+  } finally {
+    await feedA.close();
+    await feedB.close();
+  }
+});
+
+test("hidden categories hide v1 snapshot payloads and pool freshness; RSS all feed filters country", async () => {
+  const sourceId = `test-snap-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, tags, next_fetch_at)
+    VALUES (${sourceId}, 'Snapshot Hide', 'rss', ${sql.json({ feedUrl: "https://snap.example/feed.xml" } as never)}, 'T2', 'editorial', ${["ZZ"]}, '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'hotel', 'ZZ', 'hotel', 'ZZ', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: "rss", name: "Snapshot Hide", config: {}, tier: "T2" } as never)}, now())`;
+  const id = await addArticle(sourceId, 88, { selected: true });
+  const now = new Date();
+  const payload = {
+    id, title: `Snapshot ${T}`, source: { name: "Snapshot Hide", firstParty: false },
+    publishedAt: now.toISOString(), discoveredAt: now.toISOString(), category: "hotel", score: null, selected: true,
+    links: { aihot: `/items/${id}`, original: `https://example.com/${id}` },
+  };
+  const [ledger] = await sql<{ seq: string }[]>`
+    INSERT INTO selected_ledger (seq, article_id, op, payload)
+    VALUES ((SELECT coalesce(max(seq), 0) + 1 FROM selected_ledger), ${id}, 'upsert', ${sql.json(payload as never)}) RETURNING seq`;
+  await sql`INSERT INTO selected_state (article_id, in_set, payload_hash, last_seq) VALUES (${id}, true, NULL, ${ledger!.seq})
+    ON CONFLICT (article_id) DO UPDATE SET in_set = true, last_seq = EXCLUDED.last_seq`;
+  await sql`UPDATE publications SET updated_at = '2099-01-01', visible_after = now() - interval '1 minute' WHERE article_id = ${id}`;
+  await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: ["hotel"] } });
+  try {
+    const snapshot = await selectedSnapshot({ fields: "minimal", limit: 200, page: null });
+    assert.equal(snapshot.items.some((item) => item.id === id), false, "hidden categories stay out of the selected snapshot");
+    const pool = await loadPool({ channel: "all", category: null, tag: null, country: "ZZ", now });
+    assert.equal(pool.freshness.startsWith("2099-01-01"), false, "hidden rows do not move public freshness");
+  } finally {
+    await app.inject({ method: "POST", url: "/api/admin/source-eval/settings", headers, payload: { hidden_categories: [] } });
+  }
+  const restored = await selectedSnapshot({ fields: "minimal", limit: 200, page: null });
+  assert.ok(restored.items.some((item) => item.id === id));
+  const feedSource = `test-feedc-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, tags, next_fetch_at)
+    VALUES (${feedSource}, 'Feed Country', 'rss', ${sql.json({ feedUrl: "https://feedc.example/feed.xml" } as never)}, 'T2', 'editorial', ${["ZZ"]}, '2100-01-01')`;
+  const feedId = await addArticle(feedSource, 89, { selected: false, eligible: true });
+  const feedNow = new Date(Date.now() + 1000);
+  assert.ok((await itemFeed("all", null, { now: feedNow, country: "ZZ" })).includes(feedId));
+  assert.equal((await itemFeed("all", null, { now: feedNow, country: "NO" })).includes(feedId), false);
+});
+
+test("decayed rates stay bounded, review preserves flagger, and feedback follows exposure slice after move", async () => {
+  const sourceId = `test-decay-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at)
+    VALUES (${sourceId}, 'Decay', 'rss', ${sql.json({ feedUrl: "https://decay.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${sourceId}, 'hotel', 'JP', 'hotel', 'JP', '', 'active', 'v1', ${sql.json({ id: sourceId, kind: "rss", name: "Decay", config: {}, tier: "T2" } as never)}, now())`;
+  const a1 = await addArticle(sourceId, 90);
+  await sql`INSERT INTO source_eval_exposures (article_id, surface, bucket, source_id, domain, country, dimension, recorded_at)
+    VALUES (${a1}, 'public', 'b1', ${sourceId}, 'hotel', 'JP', '', now() - interval '180 days')`;
+  await sql`INSERT INTO source_eval_feedback (article_id, verdict, source_id, domain, country, dimension, actor, updated_at)
+    VALUES (${a1}, 'useful', ${sourceId}, 'hotel', 'JP', '', 'admin', now())`;
+  const weights = await computeWeights();
+  const row = weights.rows.find((item) => item.sourceId === sourceId && item.domain === "hotel" && item.country === "JP");
+  assert.ok(row);
+  assert.ok(row!.hitRate >= 0 && row!.hitRate <= 1, `hitRate bounded: ${row!.hitRate}`);
+  assert.ok(row!.falseRate >= 0 && row!.falseRate <= 1);
+  assert.ok(row!.priorHit >= 0 && row!.priorHit <= 1);
+  const a2 = await addArticle(sourceId, 91);
+  await sql`INSERT INTO source_eval_exposures (article_id, surface, bucket, source_id, domain, country, dimension)
+    VALUES (${a2}, 'public', 'b2', ${sourceId}, 'hotel', 'JP', '')`;
+  await sql`INSERT INTO source_eval_feedback (article_id, verdict, source_id, domain, country, dimension, actor, updated_at)
+    VALUES (${a2}, 'inaccurate', ${sourceId}, 'hotel', 'JP', '', 'flagger', now() - interval '180 days')`;
+  const [beforeReview] = await sql<{ actor: string; updated_at: Date }[]>`SELECT actor, updated_at FROM source_eval_feedback WHERE article_id = ${a2}`;
+  const reviewed = await reviewInaccurateFeedback(a2, "checked", "reviewer");
+  assert.equal(reviewed.actor, "flagger");
+  const [afterReview] = await sql<{ actor: string; updated_at: Date }[]>`SELECT actor, updated_at FROM source_eval_feedback WHERE article_id = ${a2}`;
+  assert.equal(afterReview!.actor, "flagger");
+  assert.equal(new Date(afterReview!.updated_at).toISOString(), new Date(beforeReview!.updated_at).toISOString());
+  const a3 = await addArticle(sourceId, 92);
+  await sql`INSERT INTO source_eval_exposures (article_id, surface, bucket, source_id, domain, country, dimension)
+    VALUES (${a3}, 'public', 'b3', ${sourceId}, 'hotel', 'JP', '')`;
+  await sql`UPDATE source_eval_pack_entries SET domain = 'legal', country = 'SG' WHERE source_id = ${sourceId}`;
+  const saved = await setFeedback({ articleId: a3, verdict: "useful", actor: "admin" });
+  assert.equal(saved.domain, "hotel");
+  assert.equal(saved.country, "JP");
+  const stats = (await feedbackStats()).find((item) => item.sourceId === sourceId && item.domain === "hotel" && item.country === "JP");
+  assert.ok(stats && stats.useful >= 1 && stats.exposures >= 1);
+  const afterMoveWeights = await computeWeights();
+  const movedRow = afterMoveWeights.rows.find((item) => item.sourceId === sourceId && item.domain === "hotel" && item.country === "JP");
+  assert.ok(movedRow && movedRow.useful >= 1);
+});
+
+test("Phase B waiting resume ignores ineligible articles and lock contention does not supersede", async () => {
+  await sql`UPDATE articles SET processing_state = 'analyzed', processing_queued_at = NULL WHERE processing_state = 'new'`;
+  const quarantinedSource = `test-waitq-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at)
+    VALUES (${quarantinedSource}, 'Wait Q', 'rss', ${sql.json({ feedUrl: "https://waitq.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${quarantinedSource}, 'testdomain', 'WQ', 'testdomain', 'WQ', '', 'active', 'v1', ${sql.json({ id: quarantinedSource, kind: "rss", name: "Wait Q", config: {}, tier: "T2" } as never)}, now())`;
+  await addArticle(quarantinedSource, 93);
+  await manualOverride(quarantinedSource, "quarantined", "structural_failure", "tester");
+  await setSetting("auto_run_enabled", true);
+  await setSetting("phase_b_window_days", 7);
+  await sql`INSERT INTO source_eval_runs (kind, status, reason, progress, started_at, finished_at)
+    VALUES ('phase_a', 'completed', '', '{}'::jsonb, now(), now())`;
+  const [waiting] = await sql<{ id: number }[]>`
+    INSERT INTO source_eval_runs (kind, status, reason, progress, started_at)
+    VALUES ('phase_b', 'waiting', 'no_articles_yet', '{}'::jsonb, now()) RETURNING id`;
+  const [runsBefore] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_runs WHERE kind = 'phase_b'`;
+  const first = await runFirstRun();
+  assert.equal(first.action, "none");
+  const [runsAfter] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM source_eval_runs WHERE kind = 'phase_b'`;
+  assert.equal(runsAfter!.n, runsBefore!.n, "ineligible-only backlog does not churn Phase B runs");
+  const eligibleSource = `test-waite-${T}`;
+  await sql`INSERT INTO sources (id, name, kind, config, tier, participation_mode, next_fetch_at)
+    VALUES (${eligibleSource}, 'Wait E', 'rss', ${sql.json({ feedUrl: "https://waite.example/feed.xml" } as never)}, 'T2', 'editorial', '2100-01-01')`;
+  await sql`INSERT INTO source_eval_pack_entries (source_id, pack_domain, pack_country, domain, country, dimension, status, pack_version, source, updated_at)
+    VALUES (${eligibleSource}, 'testdomain', 'WE', 'testdomain', 'WE', '', 'active', 'v1', ${sql.json({ id: eligibleSource, kind: "rss", name: "Wait E", config: {}, tier: "T2" } as never)}, now())`;
+  await addArticle(eligibleSource, 94);
+  await sql`INSERT INTO source_eval_settings (key, value, updated_at)
+    VALUES ('phase_b_lock', ${sql.json({ at: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), owner: "other" } as never)}, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  try {
+    const contended = await runFirstRun();
+    assert.equal(contended.action, "none");
+    const [stillWaiting] = await sql<{ status: string }[]>`SELECT status FROM source_eval_runs WHERE id = ${waiting!.id}`;
+    assert.equal(stillWaiting!.status, "waiting", "lock contention must not supersede the waiting run");
+  } finally {
+    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_b_lock'`;
+  }
+  const resumed = await runFirstRun();
+  assert.equal(resumed.action, "phase_b");
+  const [oldRun] = await sql<{ status: string }[]>`SELECT status FROM source_eval_runs WHERE id = ${waiting!.id}`;
+  assert.equal(oldRun!.status, "superseded");
+});
+
+test("insights import validates ranges and audits once", async () => {
+  const bad = await app.inject({
+    method: "POST", url: "/api/admin/source-eval/insights/import", headers,
+    payload: { data: { version: 1, slices: [{ domain: "hotel", country: "JP", sourceId: "s", exposures: -1, sampleCount: 0, hitRate: 0, falseRate: 0, factor: 1, status: "x" }] } },
+  });
+  assert.equal(bad.statusCode, 400);
+  const [before] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.insights.import'`;
+  const good = await app.inject({
+    method: "POST", url: "/api/admin/source-eval/insights/import", headers,
+    payload: { data: { version: 1, slices: [{ domain: "hotel", country: "JP", sourceId: "s", exposures: 1, sampleCount: 1, hitRate: 1, falseRate: 0, factor: 0.95, status: "x" }] } },
+  });
+  assert.equal(good.statusCode, 200);
+  const [after] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE action = 'source-eval.insights.import'`;
+  assert.equal(after!.n, before!.n + 1);
+});
+
+test("Phase A lease keeps another owner lock and reclaims a malformed lock", async () => {
+  await sql`DELETE FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+  await sql`UPDATE sources SET enabled = false`;
+  try {
+    await sql`INSERT INTO source_eval_settings (key, value, updated_at)
+      VALUES ('phase_a_lock', ${sql.json({ at: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString(), owner: "other" } as never)}, now())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+    const skipped = await runPhaseA({ actor: "test-lease" });
+    assert.match(skipped.notes, /运行中/);
+    const [kept] = await sql<{ value: { owner: string } }[]>`SELECT value FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+    assert.equal(kept!.value.owner, "other");
+    await sql`UPDATE source_eval_settings SET value = ${sql.json({ at: "not-a-date" } as never)} WHERE key = 'phase_a_lock'`;
+    const ran = await runPhaseA({ actor: "test-lease" });
+    assert.equal(ran.total, 0);
+    const remaining = await sql`SELECT key FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+    assert.equal(remaining.length, 0);
+  } finally {
+    await sql`DELETE FROM source_eval_settings WHERE key = 'phase_a_lock'`;
+  }
 });

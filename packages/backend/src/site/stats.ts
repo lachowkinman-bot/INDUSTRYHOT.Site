@@ -5,7 +5,7 @@ import type { SiteStats } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
 import { cached } from "../lib/cache.ts";
 import { publicSourceName } from "../publication/rules.ts";
-import { selectedCondition } from "../publication/scope.ts";
+import { selectedCondition, listedCondition } from "../publication/scope.ts";
 
 export type { SiteStats };
 
@@ -23,10 +23,10 @@ async function querySiteStats(now: Date): Promise<SiteStats> {
   const [[row], kinds, sample, latest] = await Promise.all([
     sql<Array<Omit<SiteStats, "sourceKinds" | "day" | "sampleSources" | "latest"> & { collected: number; selectedDay: number }>>`
       SELECT (SELECT count(*) FROM sources WHERE enabled)::int AS sources,
-             (SELECT count(*) FROM publications p WHERE p.visibility <> 'withdrawn')::int AS items,
+             (SELECT count(*) FROM publications p WHERE ${listedCondition(now)})::int AS items,
              (SELECT count(*) FROM publications p WHERE ${selectedCondition(now)})::int AS selected,
              (SELECT count(*) FROM reports WHERE kind = 'daily')::int AS dailies,
-             (SELECT count(*) FROM publications p WHERE p.visibility <> 'withdrawn' AND p.discovered_at > ${dayAgo})::int AS collected,
+             (SELECT count(*) FROM publications p WHERE ${listedCondition(now)} AND p.discovered_at > ${dayAgo})::int AS collected,
              (SELECT count(*) FROM publications p WHERE ${selectedCondition(now)} AND p.timeline_at > ${dayAgo})::int AS "selectedDay"`,
     sql<{ kind: string; n: number }[]>`SELECT kind, count(*)::int AS n FROM sources WHERE enabled GROUP BY kind ORDER BY kind`,
     // A shuffle that holds for the day, so the river keeps its sources between visits.

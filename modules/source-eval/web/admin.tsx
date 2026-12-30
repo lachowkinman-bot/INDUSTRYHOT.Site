@@ -155,12 +155,18 @@ export default function SourceEvalAdmin() {
                   <td>{row.diagnosis ? `${row.diagnosis.state} / ${row.diagnosis.reason} · ${row.diagnosis.metrics?.metrics?.items ?? row.diagnosis.metrics?.items ?? 0} 条 · 无日期 ${row.diagnosis.metrics?.metrics?.undated ?? row.diagnosis.metrics?.undated ?? 0} · 重复 ${row.diagnosis.metrics?.metrics?.duplicates ?? row.diagnosis.metrics?.duplicates ?? 0} · 命中 ${row.diagnosis.metrics?.metrics?.selectorHits ?? row.diagnosis.metrics?.selectorHits ?? 0}` : "-"}{row.lastError ? <div>错：{String(row.lastError).slice(0, 80)}</div> : null}</td>
                   <td>{row.stats ? `${row.stats.useful}/${row.stats.exposures} 有用 · 样本 ${row.stats.sampleCount}` : "无样本"}</td>
                   <td className="space-x-1">
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "reprobe" }, { success: "已复探" })}>复探</button>
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: row.enabled ? "disable" : "enable" }, { success: "已切换启停" })}>{row.enabled ? "停用" : "启用"}</button>
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "normal", reason: "manual" }, { success: "已覆盖状态" })}>恢复</button>
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "quarantined", reason: "manual" }, { success: "已隔离" })}>隔离</button>
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "pending_review", reason: "manual" }, { success: "已待复核" })}>待复核</button>
-                    <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "trial_fetch" })}>试抓</button>
+                    {row.inSources === false ? (
+                      <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "enable" }, { success: "已切换启停" })}>启用</button>
+                    ) : (
+                      <>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "reprobe" }, { success: "已复探" })}>复探</button>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: row.enabled ? "disable" : "enable" }, { success: "已切换启停" })}>{row.enabled ? "停用" : "启用"}</button>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "normal", reason: "manual" }, { success: "已覆盖状态" })}>恢复</button>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "quarantined", reason: "manual" }, { success: "已隔离" })}>隔离</button>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "override", state: "pending_review", reason: "manual" }, { success: "已待复核" })}>待复核</button>
+                        <button className="underline" onClick={() => run("POST", `/api/admin/source-eval/sources/${row.id}/action`, { action: "trial_fetch" })}>试抓</button>
+                      </>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -212,7 +218,7 @@ export default function SourceEvalAdmin() {
         <div className="mt-3 text-[12.5px]">
           <div className="font-medium">近 14 天反馈趋势</div>
           {(data.feedback.trend ?? []).length ? (data.feedback.trend ?? []).map((day: Row) => (
-            <span key={day.day} className="mr-2">{day.day}: {day.n} 条（有用 {day.useful}）</span>
+            <span key={`${day.day}-${day.domain}-${day.country}`} className="mr-2">{day.day} {day.domain || "-"}/{day.country || "-"}: {day.n} 条（有用 {day.useful}）</span>
           )) : <span>暂无反馈</span>}
         </div>
         <div className="mt-3 text-[12.5px]">
@@ -231,7 +237,7 @@ export default function SourceEvalAdmin() {
           统计切片（{data.feedback.stats.length}）：命中率=有用/曝光，误报率=(无用+失实)/曝光
           {data.feedback.stats.slice(0, 30).map((stat, index) => (
             <div key={index} className="border-t border-line pt-1">
-              {stat.domain || "-"} / {stat.country || "-"} / {stat.sourceId}：曝光 {stat.exposures}，有用 {stat.useful}，无用 {stat.useless}，失实 {stat.inaccurate}，样本 {stat.sampleCount}，命中率 {(stat.hitRate * 100).toFixed(1)}%，误报率 {(stat.falseRate * 100).toFixed(1)}%
+              {stat.domain || "-"} / {stat.country || "-"} / {stat.sourceId}：曝光 {stat.exposures}，有用 {stat.useful}，无用 {stat.useless}，失实 {stat.inaccurate}，样本 {stat.sampleCount}，覆盖率 {(stat.coverage * 100).toFixed(1)}%，命中率 {(stat.hitRate * 100).toFixed(1)}%，误报率 {(stat.falseRate * 100).toFixed(1)}%
             </div>
           ))}
         </div>
