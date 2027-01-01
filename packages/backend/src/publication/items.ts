@@ -103,6 +103,17 @@ export function countryCondition(country: string | null | undefined) {
   return sql`AND EXISTS (SELECT 1 FROM sources country_src WHERE country_src.id = p.source_id AND country_src.tags @> ${[country]}::text[])`;
 }
 
+/**
+ * Country/region choices for the reader filter. Official country sources carry their country first,
+ * then the dimension, then 官方 ([country/region, dimension, 官方]); other source tags are not places.
+ */
+export async function listCountryOptions(): Promise<string[]> {
+  const rows = await sql<{ country: string }[]>`
+    SELECT DISTINCT tags[1] AS country FROM sources
+    WHERE tags[3] = '官方' AND tags[1] IS NOT NULL AND tags[1] <> ''`;
+  return rows.map((row) => row.country).sort(new Intl.Collator("zh-Hans-CN").compare);
+}
+
 function mediaView(m: Record<string, any>, mode: "card" | "thumb" | "full" = "thumb", responsive = false): MediaView | null {
   const url = proxiedImage(m.url, mode);
   if (!url) return null;

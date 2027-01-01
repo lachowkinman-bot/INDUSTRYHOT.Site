@@ -124,6 +124,8 @@ export interface PoolResponse {
   total: number;
   todayCount: number;
   freshness: string;
+  /** Country/region filter choices from official source tags, sorted for the picker. */
+  countryOptions: string[];
 }
 
 export interface OutlineEntry {

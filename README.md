@@ -35,7 +35,7 @@
 
 - **这是可以独立部署的开源项目。** 代码以 [Apache License 2.0](LICENSE) 发布；个人、研究与开源评估使用按许可证执行。**任何商业用途（包括企业内部生产部署、托管/SaaS、收费产品或服务集成）须事先取得本仓库作者（GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)）的书面授权。** 再分发时必须保留 `LICENSE` 与 [NOTICE](NOTICE)，并在显著位置注明上游 [AIHOT](https://github.com/KKKKhazix/AIHOT) 与本仓库 [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) 两个仓库及作者署名。
 - **本仓库基于开源框架 AIHOT 构建。** 它和 AIHOT 线上跑的是同一份引擎代码，AIHOT 的更新会尽量同步过来，但没法保证每一次都同步。
-- **默认配置带 18 个公开的九大领域示范信源**，够你跑起来看效果；真正的信源和精选标准，要换成你自己行业的（见 [把它改成你的行业](#把它改成你的行业)）。
+- **默认配置带 190 个公开的九大领域示范信源**（75 个国家/地区的 167 个官方信源与 23 个媒体/官方示范源），够你跑起来看效果；真正的信源和精选标准，要换成你自己行业的（见 [把它改成你的行业](#把它改成你的行业)）。
 - **请不要用 AIHOT 的名字和 Logo。** 换上你自己的名字，它就是你的站。
 
 ## 它是怎么工作的
@@ -120,7 +120,7 @@ docker compose up -d --build
 
 - 需要 Node.js 24.11+、Git、Docker Desktop（Windows/macOS）或 Docker Engine + Compose v2（Linux）；确认 `3000` 端口空闲。
 - 不需要本机安装 PostgreSQL，Compose 自带 `postgres:17-alpine`。
-- 建议固定到发布标签：`git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.0`。发布包：<https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>。
+- 建议固定到发布标签：`git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.1`。发布包：<https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>。
 
 ### 2. 配置（密钥不落盘）
 
@@ -149,12 +149,17 @@ node scripts/mcp-check.ts http://localhost:3000/api/mcp
 
 打开 <http://localhost:3000>，后台 `/admin` 的密码是 `.env` 里的 `ADMIN_PASSWORD`。后台“信源检索评估”页应能读取状态、信源包和权重；公开页不应暴露质量/权重指标。
 
+`/all` 验收：桌面端顶部的 11 个分类标签（全部、一手与九个分类）应全部可见、不被遮挡；「国家/地区」是下拉框而不是文本框，默认包含「全部国家/地区」与示范信源覆盖的 75 个国家/地区；移动端顶部同样显示该下拉框。`GET /api/site/pool` 的返回里应包含 `countryOptions`。
+
 ### 4. 复现采集与模型流水线（控制成本）
+
+全新安装的 `setup` 会启用全部 190 个示范信源；全量首轮抓取和分析较慢、也会产生模型费用，验证时可先在后台只保留需要的信源。**公开列表只显示启用且分析通过的信源**，所以只启用少量信源时，页面只会出现这些来源的内容。
 
 1. 在 `/admin/sources` 仅启用 1 个正常信源，在来源详情点击“立即抓取”（或让 worker 按计划抓取）。
 2. `docker compose logs -f worker` 观察 `sources.fetch → content.extract-body → content.analyze → events.group`。
 3. 需要真实模型时设置 `MODEL_CALLS_ENABLED=true` 并确保环境中有 `LLM_API_KEY`；完成后可在后台模型/预算页观察回执，或 `docker compose exec db psql -U aihot -d aihot -c "SELECT service,status,count(*) FROM receipt_attempts GROUP BY 1,2;"`。
 4. 后台“内容/精选/日报”与 `/api/v1/items`、`/feed.xml` 出现结果即表示流水线通过。
+5. 查看最新内容：`/` 与 `/all` 按时间线倒序显示，新抓取且分析通过的内容排在最前。如果页面只有旧条目，确认 `/admin/sources` 里已启用要关注的来源、`docker compose logs worker` 没有积压/报错，并检查 `/api/site/pool` 的 `freshness` 与 `items[].timelineAt`；只有 OpenAI News 启用时，它自己的最新文章也可能停在较早日期，需要启用其他示范源。
 
 ### 5. 修改代码后的验证与修复流程
 
@@ -182,6 +187,7 @@ node scripts/smoke.ts --base http://localhost:3000
 | `docker compose up` 失败 | 先确认 Docker daemon 正在运行；`docker compose config` 检查 `.env`；查看 `docker compose logs setup db` |
 | Worker 日志出现 LLM 401/未配置 Key | 确认 shell 或 `.env` 有 `LLM_API_KEY`（不要打印值）；`docker compose up -d --force-recreate api worker` 重启消费进程；`/api/admin/source-eval/status` 的 `llmKeyConfigured` 应为 `true` |
 | 抓取失败/403/超时 | 检查网络与 `EGRESS_PROXY_URL`；先用来源详情“试抓”；非必需 `JINA_API_KEY` 仅影响正文兜底 |
+| 首页/全部只有旧内容或不是最新 | 公开列表只含有内容且分析通过的已启用信源；新装默认 190 个信源全部启用。用 `docker compose exec db psql -U aihot -d aihot -c "SELECT count(*) FROM sources WHERE enabled;"` 核对启用数，在 `/admin/sources` 启用需要的来源，查看 worker 抓取/分析队列和模型回执，再检查 `/api/site/pool` 的 `freshness`、`items[].timelineAt` 与 `countryOptions` |
 | 页面/接口 500 | 看 `docker compose logs --tail=100 api web`；用 `scripts/smoke.ts` 定位入口；检查 `DATABASE_URL`、迁移是否已执行 |
 | 想清空本地演示数据重来 | `docker compose down -v` 会删除数据库卷与上传目录，执行前先确认可丢弃数据 |
 

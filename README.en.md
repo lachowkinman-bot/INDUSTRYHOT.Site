@@ -35,7 +35,7 @@ The website, admin panel, selection pipeline, clustering and heat algorithms, an
 
 - **This is an independently deployable open-source project.** The code is released under the [Apache License 2.0](LICENSE); personal, research and open-source evaluation use is governed by that license. **Any commercial use (including internal production deployment, hosted/SaaS operation, or integration into a paid product or service) requires prior written authorization from the repository author (GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)).** Redistribution must retain `LICENSE` and [NOTICE](NOTICE), and prominently attribute both the upstream [AIHOT](https://github.com/KKKKhazix/AIHOT) repository and this repository [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) with their authors.
 - **This repository is built on the open-source AIHOT framework.** It runs the same engine as the live AIHOT site; updates from AIHOT are synced back whenever possible, but not every update is guaranteed to arrive.
-- **The default config ships with 18 public demo sources across the nine fields** — enough to run it and see the effect. The real sources and selection criteria are yours to fill in (see [Make it yours](#make-it-yours)).
+- **The default config ships with 190 public demo sources** (167 official sources across 75 countries/regions plus 23 media/official demo sources) — enough to run it and see the effect. The real sources and selection criteria are yours to fill in (see [Make it yours](#make-it-yours)).
 - **Please do not use the AIHOT name or logo.** Put your own name on it and it becomes your site.
 
 ## How it works
@@ -120,7 +120,7 @@ Follow these steps on a clean machine to reproduce a running site and verify a f
 
 - Node.js 24.11+, Git, Docker Desktop (Windows/macOS) or Docker Engine + Compose v2 (Linux); port `3000` must be free.
 - No local PostgreSQL is needed; Compose starts `postgres:17-alpine`.
-- Pin a release: `git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.0`. Releases: <https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>.
+- Pin a release: `git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.1`. Releases: <https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>.
 
 ### 2. Configure without writing the key to disk
 
@@ -149,12 +149,17 @@ node scripts/mcp-check.ts http://localhost:3000/api/mcp
 
 Open <http://localhost:3000>; `/admin` uses `ADMIN_PASSWORD` from `.env`. The admin Source Evaluation page should load status, packs and weights; public pages must not expose quality or weight metrics.
 
+`/all` acceptance: all 11 top category tabs (All, First-party and the nine categories) are visible on desktop without being clipped; Country/region is a dropdown (not a text input) with "All countries/regions" plus the 75 countries/regions covered by the demo sources; the same dropdown appears at the top on phones. The `GET /api/site/pool` response includes `countryOptions`.
+
 ### 4. Exercise collection and the model pipeline (cost-controlled)
+
+A fresh install's `setup` enables all 190 demo sources; the first full collection and analysis takes longer and costs model usage, so keep only the sources you need while testing. **Public lists only show enabled sources whose items pass analysis**, so enabling just a few sources only shows those sources' content.
 
 1. In `/admin/sources`, enable one working source and click Fetch now (or let the worker schedule it).
 2. Watch `docker compose logs -f worker` for `sources.fetch → content.extract-body → content.analyze → events.group`.
 3. For real model calls set `MODEL_CALLS_ENABLED=true` with `LLM_API_KEY` in the environment, then inspect receipts with `docker compose exec db psql -U aihot -d aihot -c "SELECT service,status,count(*) FROM receipt_attempts GROUP BY 1,2;"`.
 4. Content/selection/daily pages and `/api/v1/items`, `/feed.xml` reflect the results when the pipeline passes.
+5. Check latest content: `/` and `/all` are ordered newest first on the timeline, so newly collected items that pass analysis appear at the top. If the page only shows old items, confirm the sources you want are enabled in `/admin/sources`, check `docker compose logs worker` for backlog/errors, and inspect `freshness` and `items[].timelineAt` from `/api/site/pool`; with only OpenAI News enabled its own newest post may be older than today, so enable other demo sources.
 
 ### 5. Standard verify-and-fix loop
 
@@ -181,6 +186,7 @@ node scripts/smoke.ts --base http://localhost:3000
 | `docker compose up` fails | Ensure Docker daemon is running; `docker compose config`; read `docker compose logs setup db` |
 | Worker logs LLM 401 / missing key | Set `LLM_API_KEY` in the shell or `.env` (never echo it); `docker compose up -d --force-recreate api worker`; `llmKeyConfigured` on `/api/admin/source-eval/status` must be `true` |
 | Fetch fails/403/timeout | Check network and `EGRESS_PROXY_URL`; try Trial Fetch in the source page; optional `JINA_API_KEY` only affects body fallback |
+| Home/all page only shows old content or is not latest | Public lists only include items from enabled sources that pass analysis; a fresh install enables all 190 sources. Verify the enabled count with `docker compose exec db psql -U aihot -d aihot -c "SELECT count(*) FROM sources WHERE enabled;"`, enable the sources you want in `/admin/sources`, inspect the worker fetch/analyze queues and model receipts, then check `freshness`, `items[].timelineAt` and `countryOptions` on `/api/site/pool` |
 | Page/API returns 500 | Read `docker compose logs --tail=100 api web`; run `scripts/smoke.ts`; check `DATABASE_URL` and migrations |
 | Reset demo data | `docker compose down -v` deletes the database volume and uploads; confirm data is disposable first |
 

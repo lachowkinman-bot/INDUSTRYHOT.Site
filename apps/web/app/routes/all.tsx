@@ -11,7 +11,7 @@ import { ActiveFilters, CategoryTabs, FeedBar, SearchField } from "../features/f
 import { PillTabs } from "../components/ui/Tabs";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { EmptyState } from "../components/ui/Page";
-import { IconSearch } from "../components/icons";
+import { IconChevronDown, IconSearch } from "../components/icons";
 import { PhoneBar } from "../components/shell/PhoneBar";
 import { isPhone, type Screen } from "../components/shell/screens";
 import { openSearch } from "../features/search/SearchOverlay";
@@ -66,6 +66,36 @@ function pageHref(params: URLSearchParams, page: number) {
   return s ? `/all?${s}` : "/all";
 }
 
+function CountryFilterForm({ filters, countries, variant }: { filters: PoolResponse["filters"]; countries: string[]; variant: "phone" | "desktop" }) {
+  const phone = variant === "phone";
+  return (
+    <Form method="get" action="/all" className={phone ? "mb-3 flex items-center gap-1.5 lg:hidden" : "flex min-w-0 items-center gap-1.5"}>
+      {filters.channel !== "all" && <input type="hidden" name="channel" value={filters.channel} />}
+      {filters.category && <input type="hidden" name="category" value={filters.category} />}
+      {filters.tag && <input type="hidden" name="tag" value={filters.tag} />}
+      {filters.q && <input type="hidden" name="q" value={filters.q} />}
+      {filters.tab === "relevance" && <input type="hidden" name="tab" value="relevance" />}
+      <span className={`relative ${phone ? "min-w-0 flex-1" : "shrink-0"}`}>
+        <select
+          key={filters.country ?? ""}
+          name="country"
+          defaultValue={filters.country ?? ""}
+          aria-label="按国家或地区筛选"
+          onChange={(event) => event.currentTarget.form?.requestSubmit()}
+          className={`cursor-pointer appearance-none rounded-full bg-bg-sunk pl-3 pr-8 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft focus:bg-surface focus:ring-accent dark:bg-bg-muted/60 ${phone ? "h-10 w-full" : "h-[42px] w-40"}`}
+        >
+          <option value="">全部国家/地区</option>
+          {countries.map((country) => (
+            <option key={country} value={country}>{country}</option>
+          ))}
+        </select>
+        <IconChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-ink-4" />
+      </span>
+      <button type="submit" className={`shrink-0 whitespace-nowrap rounded-full px-3 text-[13px] font-medium text-accent ${phone ? "h-10" : "h-[42px] hover:bg-accent-soft"}`}>筛选国家</button>
+    </Form>
+  );
+}
+
 export default function AllPage() {
   const { data } = useLoaderData<typeof loader>();
   const [params] = useSearchParams();
@@ -73,7 +103,9 @@ export default function AllPage() {
   const f = data.filters;
   const busy = navigation.state === "loading" && navigation.location?.pathname === "/all";
   const { channel, category } = filterParams(f);
-  const keep = { channel, category, country: f.country ?? null };
+  const keep = { channel, category, tag: f.tag, country: f.country ?? null };
+  const countries = data.countryOptions ?? [];
+  const countryChoices = f.country && !countries.includes(f.country) ? [f.country, ...countries] : countries;
   const searchTabHref = (tab: "time" | "relevance") => {
     const sp = new URLSearchParams(params);
     sp.delete("page");
@@ -109,43 +141,19 @@ export default function AllPage() {
         <FeedBar base="/all" category={f.category} channel={f.channel} />
       )}
       <ActiveFilters base="/all" category={f.category} channel={f.channel} tag={f.tag} />
-      <Form method="get" action="/all" className="mb-3 flex items-center gap-1 lg:hidden">
-        {f.channel !== "all" && <input type="hidden" name="channel" value={f.channel} />}
-        {f.category && <input type="hidden" name="category" value={f.category} />}
-        {f.tag && <input type="hidden" name="tag" value={f.tag} />}
-        {f.q && <input type="hidden" name="q" value={f.q} />}
-        <input
-          name="country"
-          defaultValue={f.country ?? ""}
-          placeholder="国家/地区"
-          aria-label="按国家或地区筛选"
-          className="h-10 min-w-0 flex-1 rounded-full bg-bg-sunk px-3 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft focus:bg-surface focus:ring-accent"
-        />
-        <button type="submit" className="h-10 shrink-0 rounded-full px-3 text-[13px] font-medium text-accent">筛选国家</button>
-      </Form>
+      <CountryFilterForm filters={f} countries={countryChoices} variant="phone" />
 
-      {/* Desktop, as on 精选: the title, then one filter row with the search field aligned on the right. */}
+      {/* Desktop: the title with the search/country controls, then the full-width category tabs. */}
       <div className="hidden lg:block">
-        <h1 className="text-[24px] font-semibold leading-[1.3] text-ink">{title ?? ALL_TITLE}</h1>
-        <div className="mb-5 mt-4 flex items-center justify-between gap-4">
-          <CategoryTabs base="/all" category={f.category} channel={f.channel} layoutId="all-cat-desk" className="min-w-0" />
-          <div className="flex items-center gap-2">
-            <Form method="get" action="/all" className="flex items-center gap-1">
-              {f.channel !== "all" && <input type="hidden" name="channel" value={f.channel} />}
-              {f.category && <input type="hidden" name="category" value={f.category} />}
-              {f.tag && <input type="hidden" name="tag" value={f.tag} />}
-              {f.q && <input type="hidden" name="q" value={f.q} />}
-              <input
-                name="country"
-                defaultValue={f.country ?? ""}
-                placeholder="国家/地区"
-                aria-label="按国家或地区筛选"
-                className="h-[42px] w-28 rounded-full bg-bg-sunk px-3 text-[13px] text-ink outline-none ring-1 ring-inset ring-line-soft focus:bg-surface focus:ring-accent"
-              />
-              <button type="submit" className="h-[42px] rounded-full px-3 text-[13px] font-medium text-accent hover:bg-accent-soft">筛选国家</button>
-            </Form>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-[24px] font-semibold leading-[1.3] text-ink">{title ?? ALL_TITLE}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <CountryFilterForm filters={f} countries={countryChoices} variant="desktop" />
             <SearchField defaultValue={f.q ?? ""} keep={keep} />
           </div>
+        </div>
+        <div className="mb-5 mt-4">
+          <CategoryTabs base="/all" category={f.category} channel={f.channel} layoutId="all-cat-desk" className="min-w-0" />
         </div>
       </div>
 

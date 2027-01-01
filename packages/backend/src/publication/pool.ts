@@ -4,7 +4,7 @@ import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { one, sql, withCustomPlans, type Db } from "../db.ts";
 import { cachedByKey, sharedSearch } from "../lib/cache.ts";
 import {
-  categoryCondition, channelCondition, countryCondition, ITEM_COLUMNS, ITEM_FROM, seatHolders, tagCondition, toFeedItemSummary,
+  categoryCondition, channelCondition, countryCondition, ITEM_COLUMNS, ITEM_FROM, listCountryOptions, seatHolders, tagCondition, toFeedItemSummary,
   type ItemRow,
 } from "./items.ts";
 import { listedCondition } from "./scope.ts";
@@ -217,10 +217,13 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
 
   const { rows, total } = q ? await withSearchCapacity(run) : await run(sql);
   const today = beijingDate(now);
-  const meta = one(await sql<{ today_count: number; updated_at: Date | null }[]>`
-    SELECT (SELECT count(*) FROM publications p
-      WHERE ${listedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
-      (SELECT max(p.updated_at) FROM publications p WHERE ${listedCondition(now)}) AS updated_at`);
+  const [[meta], countryOptions] = await Promise.all([
+    sql<{ today_count: number; updated_at: Date | null }[]>`
+      SELECT (SELECT count(*) FROM publications p
+        WHERE ${listedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
+        (SELECT max(p.updated_at) FROM publications p WHERE ${listedCondition(now)}) AS updated_at`,
+    listCountryOptions(),
+  ]);
 
   const holders = await seatHolders(rows, now);
   return {
@@ -229,7 +232,8 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
     page,
     pageCount: Math.min(POOL_MAX_PAGES, Math.max(1, Math.ceil(total / POOL_PAGE_SIZE))),
     total,
-    todayCount: Number(meta.today_count),
-    freshness: (meta.updated_at ?? now).toISOString(),
+    todayCount: Number(meta!.today_count),
+    freshness: (meta!.updated_at ?? now).toISOString(),
+    countryOptions,
   };
 }
