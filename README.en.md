@@ -112,6 +112,77 @@ For machines without Node, servers in mainland China, domains and HTTPS, or runn
 
 Once the site is running, open `/agent` to copy the MCP, RSS or API setup; a web-only agent starts at `/api/v1/agent`; the API reference is at `/openapi-v1.json`.
 
+## Reproduce and fix: SOP
+
+Follow these steps on a clean machine to reproduce a running site and verify a fix.
+
+### 1. Requirements and pinned source
+
+- Node.js 24.11+, Git, Docker Desktop (Windows/macOS) or Docker Engine + Compose v2 (Linux); port `3000` must be free.
+- No local PostgreSQL is needed; Compose starts `postgres:17-alpine`.
+- Pin a release: `git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.0`. Releases: <https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>.
+
+### 2. Configure without writing the key to disk
+
+```bash
+node scripts/init-env.ts          # generates random ADMIN_PASSWORD / POSTGRES_PASSWORD / session secrets
+```
+
+Pass the model key through the shell environment (PowerShell example; never commit or paste the key into issues/logs):
+
+```powershell
+$env:LLM_API_KEY = $env:DEEPSEEK_API_KEY
+docker compose up -d --build
+```
+
+On Bash use `export LLM_API_KEY="$DEEPSEEK_API_KEY"`. Alternatively set `LLM_API_KEY` in `.env` via `scripts/init-env.ts --llm-key ...`, which writes it to the local file.
+
+### 3. Start and verify
+
+```bash
+docker compose ps                       # db healthy; api/web/worker running; setup Exited (0)
+docker compose logs --tail=100 setup
+node scripts/smoke.ts --base http://localhost:3000
+node scripts/mcp-check.ts http://localhost:3000/api/mcp
+```
+
+Open <http://localhost:3000>; `/admin` uses `ADMIN_PASSWORD` from `.env`. The admin Source Evaluation page should load status, packs and weights; public pages must not expose quality or weight metrics.
+
+### 4. Exercise collection and the model pipeline (cost-controlled)
+
+1. In `/admin/sources`, enable one working source and click Fetch now (or let the worker schedule it).
+2. Watch `docker compose logs -f worker` for `sources.fetch → content.extract-body → content.analyze → events.group`.
+3. For real model calls set `MODEL_CALLS_ENABLED=true` with `LLM_API_KEY` in the environment, then inspect receipts with `docker compose exec db psql -U aihot -d aihot -c "SELECT service,status,count(*) FROM receipt_attempts GROUP BY 1,2;"`.
+4. Content/selection/daily pages and `/api/v1/items`, `/feed.xml` reflect the results when the pipeline passes.
+
+### 5. Standard verify-and-fix loop
+
+```bash
+npm ci
+npm run typecheck
+npm run build -w @aihot/web
+node --test apps/web/tests/*.test.ts
+# Database tests need PostgreSQL; the database name must end in _test or _ci.
+docker run -d --name aihot-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/aihot_test npm test
+node scripts/smoke.ts --base http://localhost:3000
+```
+
+- Reproduce a bug with a failing test or a real HTTP/command loop first (keep redacted logs/errors), then fix and rerun these checks; green `.github/workflows/check.yml` CI is required before release.
+- Schema changes need a new migration file (`database/migrations/`, or the module's `migrations/`), online-safe single statements for release migrations, and `node scripts/check-migrations.ts --base main`; never edit released migrations.
+- For collection, extraction, selection or grouping changes, compare before/after against public real feeds or local stubs and record the sample and result counts in the PR.
+- Never commit `.env`, `models.env`, keys, cookies, user data or `.data/`; redact keys/tokens from logs and issues.
+
+### 6. Troubleshooting
+
+| Symptom | Check and fix |
+|---|---|
+| `docker compose up` fails | Ensure Docker daemon is running; `docker compose config`; read `docker compose logs setup db` |
+| Worker logs LLM 401 / missing key | Set `LLM_API_KEY` in the shell or `.env` (never echo it); `docker compose up -d --force-recreate api worker`; `llmKeyConfigured` on `/api/admin/source-eval/status` must be `true` |
+| Fetch fails/403/timeout | Check network and `EGRESS_PROXY_URL`; try Trial Fetch in the source page; optional `JINA_API_KEY` only affects body fallback |
+| Page/API returns 500 | Read `docker compose logs --tail=100 api web`; run `scripts/smoke.ts`; check `DATABASE_URL` and migrations |
+| Reset demo data | `docker compose down -v` deletes the database volume and uploads; confirm data is disposable first |
+
 ## Make it yours
 
 The easiest way: hand this repository to your agent (Claude Code, Codex, whatever) and say:

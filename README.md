@@ -112,6 +112,78 @@ docker compose up -d --build
 
 站点跑起来后，打开 `/agent` 可以复制 MCP、RSS 或 API 的接入方式；只能读网页的 Agent 从 `/api/v1/agent` 开始；接口说明在 `/openapi-v1.json`。
 
+## 复现与修复 SOP
+
+按下面的步骤可以从干净环境复现一个可运行站点，并验证改动是否修好了问题。
+
+### 1. 环境与版本
+
+- 需要 Node.js 24.11+、Git、Docker Desktop（Windows/macOS）或 Docker Engine + Compose v2（Linux）；确认 `3000` 端口空闲。
+- 不需要本机安装 PostgreSQL，Compose 自带 `postgres:17-alpine`。
+- 建议固定到发布标签：`git clone https://github.com/lachowkinman-bot/INDUSTRYHOT.Site.git myhot && cd myhot && git checkout v1.0.0`。发布包：<https://github.com/lachowkinman-bot/INDUSTRYHOT.Site/releases>。
+
+### 2. 配置（密钥不落盘）
+
+```bash
+node scripts/init-env.ts          # 生成随机 ADMIN_PASSWORD / POSTGRES_PASSWORD / 会话密钥
+```
+
+在 shell 中从环境读取模型 Key（PowerShell 示例；不要把 Key 写入 Git、Issue 或日志）：
+
+```powershell
+$env:LLM_API_KEY = $env:DEEPSEEK_API_KEY
+docker compose up -d --build
+```
+
+Bash 使用 `export LLM_API_KEY="$DEEPSEEK_API_KEY"`。也可以在 `.env` 中设置 `LLM_API_KEY`（`scripts/init-env.ts --llm-key ...`），但环境变量方式不会落盘。
+
+### 3. 启动与验收
+
+```bash
+docker compose ps                       # db healthy；api/web/worker running；setup Exited (0)
+docker compose logs --tail=100 setup
+node scripts/smoke.ts --base http://localhost:3000
+node scripts/mcp-check.ts http://localhost:3000/api/mcp
+```
+
+打开 <http://localhost:3000>，后台 `/admin` 的密码是 `.env` 里的 `ADMIN_PASSWORD`。后台“信源检索评估”页应能读取状态、信源包和权重；公开页不应暴露质量/权重指标。
+
+### 4. 复现采集与模型流水线（控制成本）
+
+1. 在 `/admin/sources` 仅启用 1 个正常信源，在来源详情点击“立即抓取”（或让 worker 按计划抓取）。
+2. `docker compose logs -f worker` 观察 `sources.fetch → content.extract-body → content.analyze → events.group`。
+3. 需要真实模型时设置 `MODEL_CALLS_ENABLED=true` 并确保环境中有 `LLM_API_KEY`；完成后可在后台模型/预算页观察回执，或 `docker compose exec db psql -U aihot -d aihot -c "SELECT service,status,count(*) FROM receipt_attempts GROUP BY 1,2;"`。
+4. 后台“内容/精选/日报”与 `/api/v1/items`、`/feed.xml` 出现结果即表示流水线通过。
+
+### 5. 修改代码后的验证与修复流程
+
+```bash
+npm ci
+npm run typecheck
+npm run build -w @aihot/web
+node --test apps/web/tests/*.test.ts
+# 数据库测试需要 PostgreSQL（数据库名必须以 _test 或 _ci 结尾）
+docker run -d --name aihot-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+# PowerShell: $env:DATABASE_URL='postgres://postgres:test@127.0.0.1:55432/aihot_test'
+DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/aihot_test npm test
+node scripts/smoke.ts --base http://localhost:3000
+```
+
+- 修 bug 时先用失败测试或真实 HTTP/命令把问题固定下来（保存脱敏日志/错误类型），再改代码并跑上述检查；提交前确认 `.github/workflows/check.yml` 的线上 CI 通过。
+- 数据库变更先改测试/迁移：新迁移放在 `database/migrations/`（模块表放模块自己的 `migrations/`），使用新的文件名，线上发布迁移保持单条在线安全语句，再用 `node scripts/check-migrations.ts --base main` 检查；不要修改已发布迁移。
+- 采集/正文解析/精选/归组相关改动，除单测外要用公开真实订阅或本地假服务对比前后结果，并把样本/数量变化写进 PR。
+- 不要提交 `.env`、`models.env`、密钥、Cookie、用户数据或 `.data/`；日志和 Issue 中的 Key/Token 一律脱敏。
+
+### 6. 常见故障定位
+
+| 现象 | 检查与处理 |
+|---|---|
+| `docker compose up` 失败 | 先确认 Docker daemon 正在运行；`docker compose config` 检查 `.env`；查看 `docker compose logs setup db` |
+| Worker 日志出现 LLM 401/未配置 Key | 确认 shell 或 `.env` 有 `LLM_API_KEY`（不要打印值）；`docker compose up -d --force-recreate api worker` 重启消费进程；`/api/admin/source-eval/status` 的 `llmKeyConfigured` 应为 `true` |
+| 抓取失败/403/超时 | 检查网络与 `EGRESS_PROXY_URL`；先用来源详情“试抓”；非必需 `JINA_API_KEY` 仅影响正文兜底 |
+| 页面/接口 500 | 看 `docker compose logs --tail=100 api web`；用 `scripts/smoke.ts` 定位入口；检查 `DATABASE_URL`、迁移是否已执行 |
+| 想清空本地演示数据重来 | `docker compose down -v` 会删除数据库卷与上传目录，执行前先确认可丢弃数据 |
+
 ## 把它改成你的行业
 
 最省事的办法：打开你的 Agent（Claude Code、Codex 都可以），把这个仓库交给它，然后说：
