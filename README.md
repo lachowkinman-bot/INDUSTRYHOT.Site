@@ -33,7 +33,7 @@
 
 ## 说在前面
 
-- **这是可以独立部署、可以商用的开源项目。** 代码以 [Apache License 2.0](LICENSE) 发布，允许商用和再分发；再分发时请保留对 [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) 与 [AIHOT](https://github.com/KKKKhazix/AIHOT) 两个仓库的署名（见 [NOTICE](NOTICE)）。
+- **这是可以独立部署的开源项目。** 代码以 [Apache License 2.0](LICENSE) 发布；个人、研究与开源评估使用按许可证执行。**任何商业用途（包括企业内部生产部署、托管/SaaS、收费产品或服务集成）须事先取得本仓库作者（GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)）的书面授权。** 再分发时必须保留 `LICENSE` 与 [NOTICE](NOTICE)，并在显著位置注明上游 [AIHOT](https://github.com/KKKKhazix/AIHOT) 与本仓库 [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) 两个仓库及作者署名。
 - **本仓库基于开源框架 AIHOT 构建。** 它和 AIHOT 线上跑的是同一份引擎代码，AIHOT 的更新会尽量同步过来，但没法保证每一次都同步。
 - **默认配置带 18 个公开的九大领域示范信源**，够你跑起来看效果；真正的信源和精选标准，要换成你自己行业的（见 [把它改成你的行业](#把它改成你的行业)）。
 - **请不要用 AIHOT 的名字和 Logo。** 换上你自己的名字，它就是你的站。
@@ -104,6 +104,8 @@ node scripts/init-env.ts --llm-key <你的模型 API Key>
 docker compose up -d --build
 ```
 
+也可以不让模型 Key 落盘：运行 `node scripts/init-env.ts`（不加 `--llm-key`）生成其余随机配置，随后在 shell 中设置 `LLM_API_KEY` 环境变量再执行 `docker compose up -d --build`。Compose 只通过环境把 `LLM_API_KEY` 传入后端容器，不会把它写进 `.env`；`LLM_BASE_URL`、`LLM_MODEL` 等仍按 `.env` 配置。使用外部环境变量时不要把 Key 提交到 Git 或粘贴到日志/Issue。
+
 打开 <http://localhost:3000>。后台在 `/admin`，管理员密码在 `.env` 的 `ADMIN_PASSWORD` 里。一两分钟后开始有内容，第一次导入的资料大约半小时处理完。
 
 机器上没有 Node、服务器在中国大陆、要配域名和 HTTPS，或者不用 Docker、直接在 Linux、macOS 上跑（Windows 用 WSL2），见 [部署](docs/deploy.md)。
@@ -155,4 +157,4 @@ docker compose up -d --build
 
 ## 许可
 
-代码以 [Apache License 2.0](LICENSE) 发布，允许商用，但再分发时必须保留对 [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) 与 [AIHOT](https://github.com/KKKKhazix/AIHOT) 两个仓库的署名（见 [NOTICE](NOTICE)）。AIHOT 的名字和 Logo 不在许可范围内。字体有自己的许可，见 [NOTICE](NOTICE)。
+代码以 [Apache License 2.0](LICENSE) 发布；个人、研究与开源评估使用按许可证执行。**任何商业用途（包括企业内部生产部署、托管/SaaS、收费产品或服务集成）须事先取得本仓库作者（GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)）的书面授权。** 再分发或分发修改版时必须保留 `LICENSE` 与 [NOTICE](NOTICE)，并在显著位置注明上游 [AIHOT](https://github.com/KKKKhazix/AIHOT) 与本仓库 [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) 两个仓库及作者署名（见 [NOTICE](NOTICE)）。AIHOT 的名字和 Logo 不在许可范围内。字体有自己的许可，见 [NOTICE](NOTICE)。

@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from "react";
 import { useRevalidator, useRouteLoaderData } from "react-router";
 import type { AdminMe } from "@aihot/contracts/admin";
+import { adminWriteRequest } from "./request";
 import { toast } from "./toast";
 
 /** A command the api refused; the message is its explanation. */
@@ -35,12 +36,7 @@ export function useAdminAction() {
       keys.current.set(label, key);
       setPending(label);
       try {
-        const res = await fetch(path, {
-          method,
-          credentials: "same-origin",
-          headers: { "content-type": "application/json", "x-csrf-token": me.csrf, "idempotency-key": key },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
+        const res = await fetch(path, adminWriteRequest(method, body, me.csrf, key));
         if (res.status === 401) {
           window.location.href = `/api/auth/login?return=${encodeURIComponent(window.location.pathname + window.location.search)}`;
           return null;

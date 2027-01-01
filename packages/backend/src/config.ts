@@ -81,13 +81,14 @@ export function credentials(group: CredentialGroup): Record<string, string> {
   const file = config.credentialsDir ? path.join(config.credentialsDir, groupFile(group)) : null;
   const parsed: Record<string, string> = file && existsSync(file) ? (parseEnv(readFileSync(file, "utf8")) as Record<string, string>) : {};
   const merged: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) merged[key] = env[key] ?? value;
+  for (const [key, value] of Object.entries(parsed)) merged[key] = env[key] && env[key].trim() !== "" ? env[key] : value;
   groupCache.set(group, merged);
   return merged;
 }
 
 export function credential(group: CredentialGroup, name: string): string | null {
-  const value = env[name] ?? credentials(group)[name];
+  const fromEnv = env[name];
+  const value = fromEnv && fromEnv.trim() !== "" ? fromEnv : credentials(group)[name];
   return value && value.trim() !== "" ? value : null;
 }
 

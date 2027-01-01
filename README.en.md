@@ -33,7 +33,7 @@ The website, admin panel, selection pipeline, clustering and heat algorithms, an
 
 ## Before you start
 
-- **This is an independently deployable, commercially usable open-source project.** The code is released under the [Apache License 2.0](LICENSE); commercial use and redistribution are permitted, provided that redistribution retains the attribution to both the [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) and [AIHOT](https://github.com/KKKKhazix/AIHOT) repositories (see [NOTICE](NOTICE)).
+- **This is an independently deployable open-source project.** The code is released under the [Apache License 2.0](LICENSE); personal, research and open-source evaluation use is governed by that license. **Any commercial use (including internal production deployment, hosted/SaaS operation, or integration into a paid product or service) requires prior written authorization from the repository author (GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)).** Redistribution must retain `LICENSE` and [NOTICE](NOTICE), and prominently attribute both the upstream [AIHOT](https://github.com/KKKKhazix/AIHOT) repository and this repository [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) with their authors.
 - **This repository is built on the open-source AIHOT framework.** It runs the same engine as the live AIHOT site; updates from AIHOT are synced back whenever possible, but not every update is guaranteed to arrive.
 - **The default config ships with 18 public demo sources across the nine fields** — enough to run it and see the effect. The real sources and selection criteria are yours to fill in (see [Make it yours](#make-it-yours)).
 - **Please do not use the AIHOT name or logo.** Put your own name on it and it becomes your site.
@@ -104,6 +104,8 @@ node scripts/init-env.ts --llm-key <your model API key>
 docker compose up -d --build
 ```
 
+To keep the model key out of files, run `node scripts/init-env.ts` without `--llm-key` to generate the other random settings, then set the `LLM_API_KEY` environment variable in your shell before `docker compose up -d --build`. Compose passes `LLM_API_KEY` to the backend containers through the environment without writing it into `.env`; `LLM_BASE_URL`, `LLM_MODEL` and the rest remain in `.env`. Never commit the key to Git or paste it into logs or issues.
+
 Open <http://localhost:3000>. The admin is at `/admin`, and the admin password is `ADMIN_PASSWORD` in `.env`. Content starts to appear after a minute or two, and the first import takes about half an hour to process.
 
 For machines without Node, servers in mainland China, domains and HTTPS, or running directly on Linux or macOS without Docker (WSL2 on Windows), see [Deployment](docs/deploy.md).
@@ -155,4 +157,4 @@ For deployment and usage questions, new ideas, and show-and-tell, head to the up
 
 ## License
 
-The code is released under the [Apache License 2.0](LICENSE). Commercial use is permitted, provided that redistribution retains the attribution to both the [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) and [AIHOT](https://github.com/KKKKhazix/AIHOT) repositories (see [NOTICE](NOTICE)). The AIHOT name and logo are not covered by the license. The fonts have their own licenses; see [NOTICE](NOTICE).
+The code is released under the [Apache License 2.0](LICENSE); personal, research and open-source evaluation use is governed by that license. **Any commercial use (including internal production deployment, hosted/SaaS operation, or integration into a paid product or service) requires prior written authorization from the repository author (GitHub [@lachowkinman-bot](https://github.com/lachowkinman-bot)).** Redistribution or distribution of modified versions must retain `LICENSE` and [NOTICE](NOTICE), and prominently attribute both the upstream [AIHOT](https://github.com/KKKKhazix/AIHOT) repository and this repository [INDUSTRYHOT.Site](https://github.com/lachowkinman-bot/INDUSTRYHOT.Site) with their authors (see [NOTICE](NOTICE)). The AIHOT name and logo are not covered by the license. The fonts have their own licenses; see [NOTICE](NOTICE).

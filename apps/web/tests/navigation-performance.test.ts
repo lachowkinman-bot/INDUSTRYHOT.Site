@@ -14,7 +14,13 @@ import { createServer } from "node:http";
 import { before, after, test } from "node:test";
 import { chromium, webkit, expect, type Browser } from "@playwright/test";
 import type { FeedItemSummary, SiteItemDetail, ReportDetail } from "@aihot/contracts/site";
+import { CATEGORY_KEYS, CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
 import { startWebServer, type WebServer } from "./web-server.ts";
+
+const categoryKeyA = CATEGORY_KEYS[0];
+const categoryKeyB = CATEGORY_KEYS[1];
+const categoryLabelA = CATEGORY_LABELS[categoryKeyA];
+const categoryLabelB = CATEGORY_LABELS[categoryKeyB];
 
 const at = '2026-10-04T08:00:00.000Z';
 const item: FeedItemSummary = {id:'navigation-fixture',title:'性能检查文章',summary:'固定摘要',reason:'固定推荐理由',source:{name:'Fixture'},publishedAt:at,timelineAt:at,category:'ai-tech',tags:[],score:80,selected:true,channel:'news',x:null};
@@ -98,15 +104,15 @@ test('SSR list and visited query variants return offline without another read',a
     await expect(page.getByRole('link',{name:'性能检查文章',exact:true})).toBeVisible({timeout:1500});
     await context.setOffline(false);
     await page.getByRole('button',{name:/^筛选/}).click();
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:categoryLabelA,exact:true}).click();
+    await expect(page.getByRole('link',{name:`取消筛选：${categoryLabelA}`,exact:true})).toBeVisible();
     await page.getByRole('button',{name:/^筛选/}).click();
-    await page.getByRole('link',{name:'产品',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:categoryLabelB,exact:true}).click();
+    await expect(page.getByRole('link',{name:`取消筛选：${categoryLabelB}`,exact:true})).toBeVisible();
     await context.setOffline(true);
     await page.goBack();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible({timeout:1500});
-    await expect(page.locator('link[rel=canonical]')).toHaveAttribute('href',origin+'/?category=ai-tech');
+    await expect(page.getByRole('link',{name:`取消筛选：${categoryLabelA}`,exact:true})).toBeVisible({timeout:1500});
+    await expect(page.locator('link[rel=canonical]')).toHaveAttribute('href',origin+`/?category=${categoryKeyA}`);
   }finally{await context.close();}
 });
 
@@ -159,17 +165,17 @@ test('intent on a selected link preserves visited data and the next revisit star
   page.on('request',request=>{if(request.url().includes('.data'))requests.push(request.url());});
   try{
     await page.goto(origin+'/');
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible();
-    await page.getByRole('link',{name:'模型',exact:true}).focus();
+    await page.getByRole('link',{name:categoryLabelA,exact:true}).click();
+    await expect(page).toHaveURL(origin+`/?category=${categoryKeyA}`);
+    await page.getByRole('link',{name:categoryLabelA,exact:true}).focus();
     await page.waitForTimeout(150);
-    await page.getByRole('link',{name:'产品',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible();
-    await page.getByRole('link',{name:'产品',exact:true}).focus();
+    await page.getByRole('link',{name:categoryLabelB,exact:true}).click();
+    await expect(page).toHaveURL(origin+`/?category=${categoryKeyB}`);
+    await page.getByRole('link',{name:categoryLabelB,exact:true}).focus();
     await page.waitForTimeout(150);
     const before=requests.length;
-    await page.getByRole('link',{name:'模型',exact:true}).click();
-    await expect(page.getByRole('link',{name:'分类 ai-tech',exact:true})).toBeVisible();
+    await page.getByRole('link',{name:categoryLabelA,exact:true}).click();
+    await expect(page).toHaveURL(origin+`/?category=${categoryKeyA}`);
     assert.deepEqual(requests.slice(before),[],'neither prefetch nor navigation may evict and reload a still-valid visited page');
   }finally{await context.close();}
 });

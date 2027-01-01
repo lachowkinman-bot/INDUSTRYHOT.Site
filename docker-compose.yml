@@ -15,13 +15,14 @@ x-backend: &backend
     DATABASE_URL: postgres://aihot:${POSTGRES_PASSWORD:-aihot}@db:5432/aihot
     AIHOT_DATA_DIR: /data
     API_BASE_URL: http://api:3001
-    # 凭据目录（models.env 等，在仓库外，只读挂载）：key 不写进 .env
+    # Credential files (optional, read-only): mount with a compose override; normally all secrets come from .env or the host environment.
     AIHOT_CREDENTIALS_DIR: /secrets
+    # Environment-provided model key wins over any credential file; an empty value falls back cleanly.
+    LLM_API_KEY: ${LLM_API_KEY:-}
     # No proxy in front limits pushes to /api/ingest/items: the api does (per client and minute; 0 turns it off).
     INGEST_RATE_LIMIT: ${INGEST_RATE_LIMIT:-10}
   volumes:
     - data:/data
-    - C:\Users\Kinman\.industryhot\secrets:/secrets:ro
   depends_on:
     db:
       condition: service_healthy
