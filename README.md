@@ -142,6 +142,7 @@ Bash 使用 `export LLM_API_KEY="$DEEPSEEK_API_KEY"`。也可以在 `.env` 中�
 ```bash
 docker compose ps                       # db healthy；api/web/worker running；setup Exited (0)
 docker compose logs --tail=100 setup
+npm ci                                  # 首次在宿主机运行验收脚本前安装 Node 依赖
 node scripts/smoke.ts --base http://localhost:3000
 node scripts/mcp-check.ts http://localhost:3000/api/mcp
 ```

@@ -142,6 +142,7 @@ On Bash use `export LLM_API_KEY="$DEEPSEEK_API_KEY"`. Alternatively set `LLM_API
 ```bash
 docker compose ps                       # db healthy; api/web/worker running; setup Exited (0)
 docker compose logs --tail=100 setup
+npm ci                                  # install Node dependencies once before running host-side checks
 node scripts/smoke.ts --base http://localhost:3000
 node scripts/mcp-check.ts http://localhost:3000/api/mcp
 ```
